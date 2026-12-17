@@ -42,7 +42,7 @@ const supabase = createClient(supabaseUrl, supabaseAnonKey);
 // MAINTENANCE MODE TOGGLE FOR VERTICAL REVENUE
 // Change this to `false` (or remove) whenever you want to restore the normal view.
 // =========================================================================
-const IS_VERTICAL_REVENUE_UNDER_MAINTENANCE = true;
+const IS_VERTICAL_REVENUE_UNDER_MAINTENANCE = false;
 
 // Lightweight, high-performance CSV parser
 function parseCSV(text) {
@@ -139,7 +139,7 @@ const formatReportDate = (dateStr) => {
   return dateStr;
 };
 
-// Sorts months chronologically
+// Sorts months chronologically (supports "May 2026" and "May-26")
 const getSortedUniqueMonths = (data) => {
   const months = Array.from(new Set(data.map(d => d.Month).filter(Boolean)));
   const monthOrder = {
@@ -148,10 +148,11 @@ const getSortedUniqueMonths = (data) => {
   };
   return months.sort((a, b) => {
     const parse = (s) => {
-      const parts = s.split(' ');
+      const parts = String(s).trim().split(/[\s-]+/);
       if (parts.length < 2) return 0;
       const m = parts[0].substring(0, 3);
-      const y = parseInt(parts[1], 10);
+      let y = parseInt(parts[1], 10);
+      if (y < 100) y += 2000;
       return y * 12 + (monthOrder[m] || 0);
     };
     return parse(a) - parse(b);
@@ -736,6 +737,7 @@ const DEFAULT_SCHEME_HOAS = [
   '520100104230071',
   '520100104230174',
   '520100101030451',
+  '520100104080152',
   '320102103030318',
   '320102101160049',
   '320102103030324',
@@ -754,6 +756,7 @@ const DEFAULT_SCHEME_HOAS = [
   '320102003020211',
   '520100101020072',
   '520100101020073',
+  '320105053010127',
   '520100104640771',
   '520100003020071'
 ];
@@ -769,8 +772,9 @@ export default function App() {
     sessionStorage.setItem('cebar_tab', activeTab);
   }, [activeTab]);
   const [theme, setTheme] = useState('dark');
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
+  const [sqlMigrationWarning, setSqlMigrationWarning] = useState('');
 
   // Authentication State
   const [currentUser, setCurrentUser] = useState(() => {
@@ -832,12 +836,41 @@ export default function App() {
   });
   const [reportMetadata, setReportMetadata] = useState([]);
 
-  // Parsed Datasets
-  const [elekhaData, setElekhaData] = useState([]);
+  // Parsed Datasets (Lazy-loaded per tab after login to minimize egress)
+  const [elekhaData, setElekhaData] = useState([]); // Revenue / legacy raw rows when needed
   const [budgetData, setBudgetData] = useState([]);
+  const [elekhaBudgetSummary, setElekhaBudgetSummary] = useState([]);
+  const [elekhaConsolidatedData, setElekhaConsolidatedData] = useState([]);
   const [hoaList, setHoaList] = useState([]);
   const [officeMapping, setOfficeMapping] = useState([]);
   const [ddoMappingList, setDdoMappingList] = useState([]);
+  const [lookupMaps, setLookupMaps] = useState(null);
+  const [mappingsLoaded, setMappingsLoaded] = useState(false);
+  const [budgetLoaded, setBudgetLoaded] = useState(false);
+  const [isBudgetLoading, setIsBudgetLoading] = useState(false);
+  const [elekhaConsolidatedLoaded, setElekhaConsolidatedLoaded] = useState(false);
+  const [isElekhaLoading, setIsElekhaLoading] = useState(false);
+  const [revenueLoadedKey, setRevenueLoadedKey] = useState('');
+  const [isRevenueLoading, setIsRevenueLoading] = useState(false);
+
+  // View modes (Consolidated by default)
+  const [budgetViewMode, setBudgetViewMode] = useState('consolidated'); // 'consolidated' | 'detailed'
+  const [expandedBudgetOffices, setExpandedBudgetOffices] = useState({});
+  const [elekhaViewMode, setElekhaViewMode] = useState('consolidated'); // 'consolidated' | 'detailed'
+  const [expandedElekhaGroups, setExpandedElekhaGroups] = useState({});
+
+  // On-demand transaction drilldown cache for Budget '+' and e-Lekha Consolidated '+'
+  const [elekhaTxnCache, setElekhaTxnCache] = useState({});
+
+  // Detailed e-Lekha Server-Side Pagination State
+  const [elekhaDetailedRows, setElekhaDetailedRows] = useState([]);
+  const [elekhaDetailedTotal, setElekhaDetailedTotal] = useState(0);
+  const [elekhaDetailedKpis, setElekhaDetailedKpis] = useState({ totalReceipts: 0, totalPayments: 0 });
+  const [elekhaDetailedLoading, setElekhaDetailedLoading] = useState(false);
+  const [elekhaDetailMonth, setElekhaDetailMonth] = useState('All');
+  const [elekhaDetailHo, setElekhaDetailHo] = useState('All');
+  const [elekhaDetailDivision, setElekhaDetailDivision] = useState('All');
+  const [elekhaDebouncedSearch, setElekhaDebouncedSearch] = useState('');
 
   // Filter Dropdowns Lists
   const [uniqueMonths, setUniqueMonths] = useState([]);
@@ -856,7 +889,6 @@ export default function App() {
 
   // Budget Tab Filters & Pagination
   const [budgetSearch, setBudgetSearch] = useState('');
-  const [budgetRegion, setBudgetRegion] = useState('All');
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [elekhaExportMenuOpen, setElekhaExportMenuOpen] = useState(false);
   const [revenueExportMenuOpen, setRevenueExportMenuOpen] = useState(false);
@@ -873,7 +905,6 @@ export default function App() {
       setTimeout(() => setIsTabProcessing(false), 500);
     }, 80);
   }, [activeTab]);
-  const [budgetFilterStatus, setBudgetFilterStatus] = useState('All'); // 'All', 'Over', 'Warning', 'Safe'
   const [budgetObjectHead, setBudgetObjectHead] = useState('All');
   const [budgetPage, setBudgetPage] = useState(0);
   const [budgetRowsPerPage, setBudgetRowsPerPage] = useState(50);
@@ -947,87 +978,91 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // Load and Parse from Supabase Database
+  // Helper to fetch rows from a table using parallel chunked pagination with explicit column selection
+  const fetchTableRows = useCallback(async (tableName, selectColumns = '*') => {
+    const limit = 1000;
+    const { count, error: countError } = await supabase
+      .from(tableName)
+      .select(selectColumns, { count: 'exact', head: true });
+
+    if (countError) throw countError;
+    const totalRows = count || 0;
+    if (totalRows === 0) return [];
+
+    const pages = Math.ceil(totalRows / limit);
+    const results = [];
+    const batchSize = 15;
+    const tablesWithId = ['e-Lekha', 'Budget', 'Revenue DDO Mapping', 'users'];
+    const shouldOrderById = tablesWithId.includes(tableName);
+
+    for (let batchStart = 0; batchStart < pages; batchStart += batchSize) {
+      const batchEnd = Math.min(batchStart + batchSize, pages);
+      const batchPromises = [];
+
+      for (let i = batchStart; i < batchEnd; i++) {
+        const from = i * limit;
+        const to = from + limit - 1;
+
+        const fetchChunkWithRetry = async (retries = 3) => {
+          for (let attempt = 0; attempt < retries; attempt++) {
+            try {
+              let query = supabase.from(tableName).select(selectColumns);
+              if (shouldOrderById) {
+                query = query.order('id', { ascending: true });
+              }
+              const { data, error } = await query.range(from, to);
+              if (error) throw error;
+              if (data) return data;
+            } catch (err) {
+              if (attempt === retries - 1) throw err;
+              await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+            }
+          }
+          return [];
+        };
+
+        batchPromises.push(fetchChunkWithRetry());
+      }
+
+      const batchResults = await Promise.all(batchPromises);
+      results.push(...batchResults.flat());
+    }
+    return results;
+  }, []);
+
+  const convertDbRowsToStrings = useCallback((rows) => {
+    return (rows || []).map(row => {
+      const obj = {};
+      for (const [key, value] of Object.entries(row)) {
+        if (value === null || value === undefined) {
+          obj[key] = '';
+        } else {
+          obj[key] = String(value).trim();
+        }
+      }
+      return obj;
+    });
+  }, []);
+
+  const normName = useCallback((v) => {
+    if (!v) return '';
+    return String(v).trim().toLowerCase().replace(/\s+/g, ' ').replace(/\.+$/, '');
+  }, []);
+
+  // 1. Load small mapping & metadata tables ONLY after login
   useEffect(() => {
-    async function loadData() {
+    if (!isLoggedIn || mappingsLoaded) return;
+    let cancelled = false;
+
+    async function loadMappings() {
       try {
         setIsLoading(true);
         setError(null);
 
-        // Helper to fetch all rows from a table using parallel chunked pagination
-        async function fetchTableRows(tableName) {
-          const limit = 1000;
-          const { count, error: countError } = await supabase
-            .from(tableName)
-            .select('*', { count: 'exact', head: true });
-
-          if (countError) throw countError;
-          const totalRows = count || 0;
-          if (totalRows === 0) return [];
-
-          const pages = Math.ceil(totalRows / limit);
-          const results = [];
-          const batchSize = 15;
-          const tablesWithId = ['e-Lekha', 'Budget', 'Revenue DDO Mapping', 'users'];
-          const shouldOrderById = tablesWithId.includes(tableName);
-
-          for (let batchStart = 0; batchStart < pages; batchStart += batchSize) {
-            const batchEnd = Math.min(batchStart + batchSize, pages);
-            const batchPromises = [];
-
-            for (let i = batchStart; i < batchEnd; i++) {
-              const from = i * limit;
-              const to = from + limit - 1;
-
-              const fetchChunkWithRetry = async (retries = 3) => {
-                for (let attempt = 0; attempt < retries; attempt++) {
-                  try {
-                    let query = supabase.from(tableName).select('*');
-                    if (shouldOrderById) {
-                      query = query.order('id', { ascending: true });
-                    }
-                    const { data, error } = await query.range(from, to);
-                    if (error) throw error;
-                    if (data) return data;
-                  } catch (err) {
-                    if (attempt === retries - 1) throw err;
-                    await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-                  }
-                }
-                return [];
-              };
-
-              batchPromises.push(fetchChunkWithRetry());
-            }
-
-            const batchResults = await Promise.all(batchPromises);
-            results.push(...batchResults.flat());
-          }
-          return results;
-        }
-
-        // Helper to convert DB objects/values to trimmed strings to preserve codebase compatibility
-        function convertDbRowsToStrings(rows) {
-          return rows.map(row => {
-            const obj = {};
-            for (const [key, value] of Object.entries(row)) {
-              if (value === null || value === undefined) {
-                obj[key] = '';
-              } else {
-                obj[key] = String(value).trim();
-              }
-            }
-            return obj;
-          });
-        }
-
-        // Fetch all tables from Supabase in parallel
-        const [rawHoaList, rawMapping, rawDdoMapping, rawElekha, rawBudget, rawMetadata, rawSchemeHoa] = await Promise.all([
+        const [rawHoaList, rawMapping, rawDdoMapping, rawMetadata, rawSchemeHoa] = await Promise.all([
           fetchTableRows('Revenue_hoa'),
           fetchTableRows('office_mapping'),
           fetchTableRows('Revenue DDO Mapping'),
-          fetchTableRows('e-Lekha'),
-          fetchTableRows('Budget'),
           fetchTableRows('report_metadata').catch(err => {
             console.warn('report_metadata table not found or failed to load:', err);
             return [];
@@ -1042,15 +1077,14 @@ export default function App() {
             })
         ]);
 
+        if (cancelled) return;
+
         const hoas = convertDbRowsToStrings(rawHoaList);
         const mapping = convertDbRowsToStrings(rawMapping);
         const ddoMap = convertDbRowsToStrings(rawDdoMapping);
-        const elekhaRaw = convertDbRowsToStrings(rawElekha);
-        const budgetRaw = convertDbRowsToStrings(rawBudget);
         const metadata = convertDbRowsToStrings(rawMetadata);
         const schemeHoas = convertDbRowsToStrings(rawSchemeHoa || []);
 
-        // Scheme HOA set from table "Scheme_HOA" (column "Scheme HOA")
         const schemeHoaSet = new Set();
         schemeHoas.forEach(r => {
           const code = String(r['Scheme HOA'] || r['Scheme_HOA'] || r['scheme hoa'] || r['scheme_hoa'] || r['HOA'] || r['HOA Code'] || Object.values(r)[0] || '').trim();
@@ -1058,18 +1092,10 @@ export default function App() {
             schemeHoaSet.add(code);
           }
         });
-
-        // Fallback to default list from Scheme HOA.csv if table is currently empty
         if (schemeHoaSet.size === 0) {
           DEFAULT_SCHEME_HOAS.forEach(code => schemeHoaSet.add(code));
         }
 
-        const normName = (v) => {
-          if (!v) return '';
-          return String(v).trim().toLowerCase().replace(/\s+/g, ' ').replace(/\.+$/, '');
-        };
-
-        // Build mapping maps from updated office_mapping
         const officeIdToNameMap = {};
         const officeIdToRegionMap = {};
         const officeNameToRegionMap = {};
@@ -1078,7 +1104,6 @@ export default function App() {
           const rawName = String(m['Office Name'] || m['office_name'] || m['Office_Name'] || '').trim();
           const rawReg = String(m['Region'] || m['region'] || '').trim();
           const n = normName(rawName);
-
           if (id) {
             officeIdToNameMap[id] = rawName;
             if (rawReg) officeIdToRegionMap[id] = rawReg;
@@ -1088,7 +1113,6 @@ export default function App() {
           }
         });
 
-        // DDO Code -> { ho, division, region, ddoCode } (from updated Revenue DDO Mapping)
         const ddoCodeMap = {};
         ddoMap.forEach(d => {
           const rawCode = String(d['DDO Code'] || d['ddo_code'] || d['DDO_Code'] || '').trim();
@@ -1105,7 +1129,6 @@ export default function App() {
           }
         });
 
-        // Build description-to-HOA map from Revenue_hoa (do not overwrite with generic e-Lekha codes!)
         const descToHoaMap = {};
         hoas.forEach(item => {
           const code = item['HOA Code'];
@@ -1115,118 +1138,69 @@ export default function App() {
           }
         });
 
-        // Map e-Lekha generic HOA codes to detailed HOA Codes using Description
-        const elekhaToRevenueHoaMap = {
-          '48 speed post doc_ddd': '120100101020100',
-          'atm annual maintenance charge account': '120100200260000',
-          'aadhaar new aadhar enrollment': '120100200230100',
-          'aadhaar other biometric/demography updation': '120100200220100',
-          'commission for popsk transactions': '120100200190000',
-          'commission on indian postal orders': '120100102030000',
-          'commission on inland money orders': '120100102100000',
-          'commission on railway prss': '120100108000000',
-          'commission on revenue/non postal stamps': '120100200120000',
-          'custom duty on outward international mails': '120101000000000',
-          'e-payment service charges- education': '120100800040100',
-          'e-payment service charges- finance': '120100800040100',
-          'fees for communication of marks to candidates': '120100800180100',
-          'fees from contractors': '120100800340000',
-          'media post': '120100800110000',
-          'neft/rtgs charges from customer': '120100200250000',
-          'posb_cheque book issuance fee': '120100200030000',
-          'prc -international express airmail service': '120100101250100',
-          'prc -international tracked packet service': '120100101280100',
-          'prc e-post services.': '120100101120100',
-          'prc- india post parcel-retail': '120100101220100',
-          'prc- international air parcel': '120100101260100',
-          'prc- joint parcel product(railways)': '120100101220100',
-          'prc- magazine post': '120100101330000',
-          'prc-business post': '120100101030100',
-          'prc-india post parcel -contractual': '120100101220100',
-          'prc-international letters (registered)': '120100101270100',
-          'prc-registered letter/article': '120100101310100',
-          'prc-remotely managed franking machine': '120100101230100',
-          'prc-speed post parcel': '120100101290100',
-          'post boxes & bags': '120100200050000',
-          'postage realized in cash for ordinary services': '120100101010100',
-          'rent & taxes': '120100200060100',
-          'retail post': '120100800010100',
-          'revenue - logistics post (surface)': '120100800130100',
-          'revenue on account of pmjjby': '120100800570100',
-          'sale of philatelystamps through bureaux/pos/exhibi': '120100101160300',
-          'sale of postage stamps': '120100101100100',
-          'sale of publications & blank form etc.': '120100800190100',
-          'sale of service stamps': '120100101110100',
-          'sale of special stamps & other materials': '120100800370100',
-          'sale of waste paper dead stock etc': '120100800340000',
-          'direct post': '120100101060000',
-          'bill mail service': '120100101090000',
-          'deduct refunds': '120100800440000',
-          'examination fee etc.': '120100800180100',
-          'joint parcel product(railways)': '120100101220100',
-          'logistics post': '120100800130100',
-          'registered parcel': '120100101300100',
-          'speed post': '120100101020100',
-          'speed post parcel': '120100101290100',
-          'business post': '120100101030100',
-          'magazine post': '120100101330000'
-        };
+        const regionsSet = new Set();
+        mapping.forEach(m => { if (m.Region) regionsSet.add(m.Region.trim()); });
+        ddoMap.forEach(d => { if (d.Region) regionsSet.add(d.Region.trim()); });
 
-        const pliRpliDetails = hoas.filter(item =>
-          ['PLI', 'PLI Direct Cost', 'RPLI', 'RPLI Direct Cost'].includes(item.Category)
-        ).map(item => item['HOA Code']?.trim());
-
-        const elekha = elekhaRaw.map(row => {
-          const originalHoa = String(row.HOA || '').trim();
-          let mappedHoa = originalHoa;
-
-          // Match any e-Lekha HOA starting with PLI/RPLI detailed codes
-          const matchedDetailCode = pliRpliDetails.find(code => originalHoa.startsWith(code));
-          if (matchedDetailCode) {
-            mappedHoa = matchedDetailCode;
-          }
-
-          const rawDdo = String(row['DDO Code'] || row['ddo_code'] || '').trim();
-          const cleanDdo = rawDdo.split('.')[0];
-          const unpaddedDdo = cleanDdo.replace(/^0+/, '') || '0';
-          const ddo = ddoCodeMap[cleanDdo] || ddoCodeMap[unpaddedDdo] || ddoCodeMap[cleanDdo.padStart(6, '0')];
-
-          // e-Lekha tab Region: correctly as per updated office_mapping SQL table
-          const hoNorm = normName(row.HO);
-          const divNorm = normName(row.Division);
-          const ddoHoNorm = ddo ? normName(ddo.ho) : '';
-          const ddoDivNorm = ddo ? normName(ddo.division) : '';
-
-          const officeRegion =
-            officeNameToRegionMap[hoNorm] ||
-            officeNameToRegionMap[divNorm] ||
-            (ddoHoNorm ? officeNameToRegionMap[ddoHoNorm] : '') ||
-            (ddoDivNorm ? officeNameToRegionMap[ddoDivNorm] : '') ||
-            (ddo ? ddo.region : '') ||
-            row.Region ||
-            '';
-
-          return {
-            ...row,
-            HOA: originalHoa,
-            MappedHOA: mappedHoa,
-            SourceRegion: row.Region,
-            Region: officeRegion,
-            // Vertical Revenue fields: strictly from "Revenue DDO Mapping"
-            VR_DDO: ddo ? ddo.ddoCode : cleanDdo,
-            VR_HO: ddo ? ddo.ho : (row.HO || ''),
-            VR_Division: ddo ? ddo.division : (row.Division || ''),
-            VR_Region: ddo ? ddo.region : (officeRegion || row.Region || '')
-          };
+        setHoaList(hoas);
+        setOfficeMapping(mapping);
+        setDdoMappingList(ddoMap);
+        setReportMetadata(metadata);
+        setSchemeHoaList(schemeHoas);
+        setUniqueRegions(Array.from(regionsSet).sort());
+        setLookupMaps({
+          officeIdToNameMap,
+          officeIdToRegionMap,
+          officeNameToRegionMap,
+          ddoCodeMap,
+          descToHoaMap,
+          schemeHoaArray: Array.from(schemeHoaSet)
         });
+        setMappingsLoaded(true);
+        setIsLoading(false);
+      } catch (err) {
+        if (cancelled) return;
+        console.error("Error loading Supabase mapping data:", err);
+        setError("Error: Failed to retrieve mapping data from Supabase database.");
+        setIsLoading(false);
+      }
+    }
 
-        // Process Budget data with standard naming & HOA resolution
+    loadMappings();
+    return () => { cancelled = true; };
+  }, [isLoggedIn, mappingsLoaded, fetchTableRows, convertDbRowsToStrings, normName]);
+
+  // 2. Lazy-load Budget Report data + consolidated e-Lekha Budget Summary (~1,471 rows instead of 172k+)
+  useEffect(() => {
+    if (!isLoggedIn || !mappingsLoaded || !lookupMaps || activeTab !== 'budget' || budgetLoaded) return;
+    let cancelled = false;
+
+    async function loadBudgetTabData() {
+      try {
+        setIsBudgetLoading(true);
+        const budgetSelectCols = '"Office ID","Office Name","HOA","HOA Description","Allotted Budget (A)","Reallotted Budget (B)","Distributed Budget (C)","Transferred Budget (D)","Re-Appropritaion Receipt (E)","Re-Appropritaion Transferred (F)","Reserved Budget (G)","Consumed Budget (H)"';
+
+        const [rawBudget, rawElekhaBudgetSummary] = await Promise.all([
+          fetchTableRows('Budget', budgetSelectCols),
+          fetchTableRows('elekha_budget_summary').catch(err => {
+            console.warn('elekha_budget_summary not found:', err);
+            setSqlMigrationWarning('Consolidated database views are not installed yet. Please run supabase_optimization.sql in your Supabase SQL Editor to enable e-Lekha consolidated summaries and drilldowns.');
+            return [];
+          })
+        ]);
+
+        if (cancelled) return;
+
+        const budgetRaw = convertDbRowsToStrings(rawBudget);
+        const { officeIdToNameMap, officeIdToRegionMap, officeNameToRegionMap, descToHoaMap, schemeHoaArray } = lookupMaps;
+        const schemeHoaSet = new Set(schemeHoaArray);
+
         const budget = budgetRaw.map(row => {
           const officeId = String(row['Office ID'] || '').trim();
           const rawOfficeName = String(row['Office Name'] || '').trim();
           const officeName = officeIdToNameMap[officeId] || rawOfficeName || '';
 
-          let region = officeIdToRegionMap[officeId] ||
+          const region = officeIdToRegionMap[officeId] ||
             officeNameToRegionMap[normName(officeName)] ||
             officeNameToRegionMap[normName(rawOfficeName)] ||
             row['Region'] || '';
@@ -1261,64 +1235,375 @@ export default function App() {
           };
         });
 
-        setHoaList(hoas);
-        setOfficeMapping(mapping);
+        const summaryRows = (rawElekhaBudgetSummary || []).map(r => {
+          const ho = String(r.ho || '').trim();
+          const hoNorm = normName(ho);
+          const mappedReg = officeNameToRegionMap[hoNorm] || String(r.region || '').trim();
+          return {
+            ho_lower: String(r.ho_lower || ho.toLowerCase()).trim(),
+            hoa_lower: String(r.hoa_lower || String(r.hoa || '').toLowerCase()).trim(),
+            ho,
+            hoa: String(r.hoa || '').trim(),
+            region: mappedReg,
+            description: String(r.description || '').trim(),
+            total_receipt: Number(r.total_receipt || 0),
+            total_payment: Number(r.total_payment || 0),
+            txn_count: Number(r.txn_count || 0)
+          };
+        });
+
         setBudgetData(budget);
-        setElekhaData(elekha);
-        setDdoMappingList(ddoMap);
-        setReportMetadata(metadata);
-        setSchemeHoaList(schemeHoas);
-
-        // Extract dropdown configuration details
-        const sortedMonths = getSortedUniqueMonths(elekha);
-        setUniqueMonths(sortedMonths);
-
-        // Aggregate all unique region names from Office_Mapping, budget, and e-Lekha
-        const regionsSet = new Set();
-        mapping.forEach(m => { if (m.Region) regionsSet.add(m.Region.trim()); });
-        budget.forEach(b => { if (b.Region) regionsSet.add(b.Region.trim()); });
-        elekha.forEach(e => { if (e.Region) regionsSet.add(e.Region.trim()); });
-        ddoMap.forEach(d => { if (d.Region) regionsSet.add(d.Region.trim()); });
-
-        setUniqueRegions(Array.from(regionsSet).sort());
-
-        // Default month for standard filters
-        if (sortedMonths.length > 0) {
-          const latestMonth = sortedMonths[sortedMonths.length - 1];
-          setSelectedMonth('All'); // Show all data by default
-          setElekhaColumnFilters({}); // No initial month filter (shows all data)
-
-          // Default Period settings for Vertical Revenue
-          setP1From(sortedMonths[0]);
-          setP1To(sortedMonths[0]);
-          setP2From(sortedMonths[0]);
-          setP2To(sortedMonths[sortedMonths.length - 1]);
-
-          // Set default generated config
-          setGeneratedConfig({
-            type: 'Month',
-            p1From: sortedMonths[0],
-            p1To: sortedMonths[0],
-            p2From: sortedMonths[0],
-            p2To: sortedMonths[sortedMonths.length - 1],
-            p1FromDate: '2026-04-01',
-            p1ToDate: '2026-04-30',
-            p2FromDate: '2026-04-01',
-            p2ToDate: '2026-05-31',
-            reportType: 'Detail',
-            groupBy: 'ho'
-          });
-        }
-
-        setIsLoading(false);
+        setElekhaBudgetSummary(summaryRows);
+        setBudgetLoaded(true);
       } catch (err) {
-        console.error("Error loading Supabase database data:", err);
-        setError("Error: Failed to retrieve data from Supabase database. Make sure your database tables are populated and credentials are set correctly.");
-        setIsLoading(false);
+        console.error('Error loading budget tab data:', err);
+        setError('Error: Failed to retrieve Budget Report data from Supabase.');
+      } finally {
+        if (!cancelled) setIsBudgetLoading(false);
       }
     }
-    loadData();
-  }, []);
+
+    loadBudgetTabData();
+    return () => { cancelled = true; };
+  }, [isLoggedIn, mappingsLoaded, lookupMaps, activeTab, budgetLoaded, fetchTableRows, convertDbRowsToStrings, normName]);
+
+  // Helper to enrich summary/raw e-Lekha rows with Region & Vertical Revenue fields
+  const enrichElekhaRow = useCallback((row) => {
+    if (!lookupMaps) return row;
+    const { officeNameToRegionMap, ddoCodeMap } = lookupMaps;
+    const rawDdo = String(row['DDO Code'] || row['ddo_code'] || '').trim();
+    const cleanDdo = rawDdo.split('.')[0];
+    const unpaddedDdo = cleanDdo.replace(/^0+/, '') || '0';
+    const ddo = ddoCodeMap[cleanDdo] || ddoCodeMap[unpaddedDdo] || ddoCodeMap[cleanDdo.padStart(6, '0')];
+
+    const hoNorm = normName(row.HO);
+    const divNorm = normName(row.Division);
+    const ddoHoNorm = ddo ? normName(ddo.ho) : '';
+    const ddoDivNorm = ddo ? normName(ddo.division) : '';
+
+    const officeRegion =
+      officeNameToRegionMap[hoNorm] ||
+      officeNameToRegionMap[divNorm] ||
+      (ddoHoNorm ? officeNameToRegionMap[ddoHoNorm] : '') ||
+      (ddoDivNorm ? officeNameToRegionMap[ddoDivNorm] : '') ||
+      (ddo ? ddo.region : '') ||
+      row.Region ||
+      '';
+
+    return {
+      ...row,
+      SourceRegion: row.Region,
+      Region: officeRegion,
+      VR_DDO: ddo ? ddo.ddoCode : cleanDdo,
+      VR_HO: ddo ? ddo.ho : (row.HO || ''),
+      VR_Division: ddo ? ddo.division : (row.Division || ''),
+      VR_Region: ddo ? ddo.region : (officeRegion || row.Region || '')
+    };
+  }, [lookupMaps, normName]);
+
+  // 3. Lazy-load Consolidated e-Lekha Summary (Month + HO + Division + HOA, ~2,800 rows)
+  useEffect(() => {
+    if (!isLoggedIn || !mappingsLoaded || !lookupMaps || activeTab !== 'elekha' || elekhaConsolidatedLoaded) return;
+    let cancelled = false;
+
+    async function loadElekhaConsolidated() {
+      try {
+        setIsElekhaLoading(true);
+        const rawSummary = await fetchTableRows('elekha_consolidated_summary').catch(err => {
+          console.warn('elekha_consolidated_summary not found:', err);
+          setSqlMigrationWarning('Consolidated database views are not installed yet. Please run supabase_optimization.sql in your Supabase SQL Editor to enable consolidated e-Lekha & paginated views.');
+          return [];
+        });
+
+        if (cancelled) return;
+
+        const mapped = (rawSummary || []).map(r => {
+          const base = {
+            Month: String(r.Month || '').trim(),
+            HO: String(r.HO || '').trim(),
+            Division: String(r.Division || '').trim(),
+            HOA: String(r.HOA || '').trim(),
+            Region: String(r.Region || '').trim(),
+            'DDO Code': String(r['DDO Code'] || '').trim(),
+            Description: String(r.Description || '').trim(),
+            totalReceipt: Number(r.total_receipt || 0),
+            totalPayment: Number(r.total_payment || 0),
+            netDiff: Number(r.total_receipt || 0) - Number(r.total_payment || 0),
+            txnCount: Number(r.txn_count || 0)
+          };
+          return enrichElekhaRow(base);
+        });
+
+        const sortedMonths = getSortedUniqueMonths(mapped);
+        if (sortedMonths.length > 0) {
+          setUniqueMonths(sortedMonths);
+        }
+
+        setElekhaConsolidatedData(mapped);
+        setElekhaConsolidatedLoaded(true);
+      } catch (err) {
+        console.error('Error loading consolidated e-Lekha:', err);
+      } finally {
+        if (!cancelled) setIsElekhaLoading(false);
+      }
+    }
+
+    loadElekhaConsolidated();
+    return () => { cancelled = true; };
+  }, [isLoggedIn, mappingsLoaded, lookupMaps, activeTab, elekhaConsolidatedLoaded, fetchTableRows, enrichElekhaRow]);
+
+  // Debounce global search for server-side Detailed e-Lekha mode
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setElekhaDebouncedSearch(elekhaSearch);
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [elekhaSearch]);
+
+  // 4. Server-side paginated Detailed e-Lekha fetcher
+  useEffect(() => {
+    if (!isLoggedIn || !mappingsLoaded || activeTab !== 'elekha' || elekhaViewMode !== 'detailed') return;
+    let cancelled = false;
+
+    async function loadDetailedElekhaPage() {
+      try {
+        setElekhaDetailedLoading(true);
+        let allowedHos = null;
+        if (currentUser && currentUser.offices && currentUser.offices.length > 0) {
+          const hoNames = new Set();
+          officeMapping.forEach(m => {
+            const id = String(m['Office ID'] || m['office_id'] || '').trim();
+            const name = String(m['Office Name'] || m['office_name'] || '').trim().toLowerCase();
+            if (id && name && currentUser.offices.includes(id)) {
+              hoNames.add(name);
+            }
+          });
+          allowedHos = Array.from(hoNames);
+        }
+
+        const { data, error: rpcErr } = await supabase.rpc('get_elekha_detailed_page', {
+          p_search: elekhaDebouncedSearch || '',
+          p_month: elekhaDetailMonth || 'All',
+          p_region: filterRegion || 'All',
+          p_ddo: filterDdoCode.trim() || '',
+          p_ho: elekhaDetailHo || 'All',
+          p_division: elekhaDetailDivision || 'All',
+          p_hoa: filterHoa.trim() || '',
+          p_allowed_hos: allowedHos,
+          p_limit: elekhaRowsPerPage,
+          p_offset: elekhaPage * elekhaRowsPerPage
+        });
+
+        if (rpcErr) throw rpcErr;
+        if (cancelled) return;
+
+        const payload = data || {};
+        const rows = Array.isArray(payload.rows) ? payload.rows.map(enrichElekhaRow) : [];
+        setElekhaDetailedRows(rows);
+        setElekhaDetailedTotal(Number(payload.total_count || 0));
+        setElekhaDetailedKpis({
+          totalReceipts: Number(payload.total_receipt || 0),
+          totalPayments: Number(payload.total_payment || 0)
+        });
+        setSqlMigrationWarning('');
+      } catch (err) {
+        if (cancelled) return;
+        console.error('Error loading detailed e-Lekha page:', err);
+        const msg = String(err?.message || err || '');
+        const isMissingRpc = err?.code === '42883' || err?.code === 'PGRST202' || msg.includes('Could not find the function') || msg.includes('does not exist');
+        setSqlMigrationWarning(
+          isMissingRpc
+            ? 'Detailed server-side pagination RPC is not available yet. Please run supabase_optimization.sql in Supabase SQL Editor.'
+            : `Failed to load detailed e-Lekha page: ${msg}`
+        );
+      } finally {
+        if (!cancelled) setElekhaDetailedLoading(false);
+      }
+    }
+
+    loadDetailedElekhaPage();
+    return () => { cancelled = true; };
+  }, [
+    isLoggedIn,
+    mappingsLoaded,
+    activeTab,
+    elekhaViewMode,
+    elekhaDebouncedSearch,
+    elekhaDetailMonth,
+    filterRegion,
+    filterDdoCode,
+    elekhaDetailHo,
+    elekhaDetailDivision,
+    filterHoa,
+    elekhaPage,
+    elekhaRowsPerPage,
+    currentUser,
+    officeMapping,
+    enrichElekhaRow
+  ]);
+
+  // 5. Lazy-load Vertical Revenue data ONLY when Revenue tab is opened
+  useEffect(() => {
+    if (!isLoggedIn || !mappingsLoaded || !lookupMaps || activeTab !== 'revenue' || IS_VERTICAL_REVENUE_UNDER_MAINTENANCE) return;
+    let cancelled = false;
+
+    const revType = generatedConfig ? generatedConfig.type : 'Month';
+    const targetKey = revType === 'Month'
+      ? 'Month'
+      : `Day_${generatedConfig?.p1FromDate}_${generatedConfig?.p1ToDate}_${generatedConfig?.p2FromDate}_${generatedConfig?.p2ToDate}`;
+
+    if (revenueLoadedKey === targetKey) return;
+
+    async function loadRevenueData() {
+      try {
+        setIsRevenueLoading(true);
+        const pliRpliDetails = hoaList
+          .filter(item => ['PLI', 'PLI Direct Cost', 'RPLI', 'RPLI Direct Cost'].includes(item.Category))
+          .map(item => item['HOA Code']?.trim());
+
+        let rawRows = [];
+        if (revType === 'Month') {
+          rawRows = await fetchTableRows('elekha_revenue_month_summary');
+        } else {
+          const { data, error: rpcErr } = await supabase.rpc('get_elekha_revenue_by_dates', {
+            p_p1_from: generatedConfig.p1FromDate,
+            p_p1_to: generatedConfig.p1ToDate,
+            p_p2_from: generatedConfig.p2FromDate,
+            p_p2_to: generatedConfig.p2ToDate
+          });
+          if (rpcErr) throw rpcErr;
+          rawRows = data || [];
+        }
+
+        if (cancelled) return;
+
+        const mapped = rawRows.map(row => {
+          const originalHoa = String(row.HOA || '').trim();
+          let mappedHoa = originalHoa;
+          const matchedDetailCode = pliRpliDetails.find(code => originalHoa.startsWith(code));
+          if (matchedDetailCode) {
+            mappedHoa = matchedDetailCode;
+          }
+          return enrichElekhaRow({
+            Month: String(row.Month || '').trim(),
+            'Txn Date': String(row['Txn Date'] || '').trim(),
+            'DDO Code': String(row['DDO Code'] || '').trim(),
+            HO: String(row.HO || '').trim(),
+            Division: String(row.Division || '').trim(),
+            Region: String(row.Region || '').trim(),
+            HOA: originalHoa,
+            MappedHOA: mappedHoa,
+            'Receipt (Rs.)': String(row.total_receipt ?? row['Receipt (Rs.)'] ?? '0'),
+            'Payment (Rs.)': String(row.total_payment ?? row['Payment (Rs.)'] ?? '0')
+          });
+        });
+
+        const sortedMonths = getSortedUniqueMonths(mapped);
+        if (sortedMonths.length > 0) {
+          setUniqueMonths(sortedMonths);
+          if (!generatedConfig) {
+            setP1From(sortedMonths[0]);
+            setP1To(sortedMonths[0]);
+            setP2From(sortedMonths[0]);
+            setP2To(sortedMonths[sortedMonths.length - 1]);
+            setGeneratedConfig({
+              type: 'Month',
+              p1From: sortedMonths[0],
+              p1To: sortedMonths[0],
+              p2From: sortedMonths[0],
+              p2To: sortedMonths[sortedMonths.length - 1],
+              p1FromDate: '2026-04-01',
+              p1ToDate: '2026-04-30',
+              p2FromDate: '2026-04-01',
+              p2ToDate: '2026-05-31',
+              reportType: 'Detail',
+              groupBy: 'ho'
+            });
+          }
+        }
+
+        setElekhaData(mapped);
+        setRevenueLoadedKey(targetKey);
+      } catch (err) {
+        if (cancelled) return;
+        console.error('Error loading Vertical Revenue summary:', err);
+        const msg = String(err?.message || err || '');
+        const isMissing = err?.code === '42P01' || err?.code === '42883' || err?.code === 'PGRST202' || err?.code === 'PGRST205' || msg.includes('does not exist') || msg.includes('Could not find');
+        setSqlMigrationWarning(
+          isMissing
+            ? 'Vertical Revenue summary views are not installed yet. Please run supabase_optimization.sql in Supabase SQL Editor.'
+            : `Failed to load Vertical Revenue summary: ${msg}`
+        );
+      } finally {
+        if (!cancelled) setIsRevenueLoading(false);
+      }
+    }
+
+    loadRevenueData();
+    return () => { cancelled = true; };
+  }, [isLoggedIn, mappingsLoaded, lookupMaps, activeTab, generatedConfig, revenueLoadedKey, hoaList, fetchTableRows, enrichElekhaRow]);
+
+  // On-demand transaction fetcher for Budget '+' expand
+  const fetchBudgetRowTxns = useCallback(async (ho, hoa) => {
+    const cacheKey = `budget_${String(ho || '').trim().toLowerCase()}_${String(hoa || '').trim().toLowerCase()}`;
+    if (elekhaTxnCache[cacheKey]?.loaded || elekhaTxnCache[cacheKey]?.loading) return;
+
+    setElekhaTxnCache(prev => ({
+      ...prev,
+      [cacheKey]: { loading: true, loaded: false, rows: [], error: null }
+    }));
+
+    try {
+      const { data, error: rpcErr } = await supabase.rpc('get_elekha_txns_for_budget', {
+        p_ho: String(ho || '').trim(),
+        p_hoa: String(hoa || '').trim(),
+        p_limit: 500
+      });
+      if (rpcErr) throw rpcErr;
+      setElekhaTxnCache(prev => ({
+        ...prev,
+        [cacheKey]: { loading: false, loaded: true, rows: data || [], error: null }
+      }));
+    } catch (err) {
+      console.error('Error fetching budget row transactions:', err);
+      setElekhaTxnCache(prev => ({
+        ...prev,
+        [cacheKey]: { loading: false, loaded: false, rows: [], error: err.message || 'Failed to load transactions' }
+      }));
+    }
+  }, [elekhaTxnCache]);
+
+  // On-demand transaction fetcher for Consolidated e-Lekha '+' expand
+  const fetchElekhaGroupTxns = useCallback(async (month, ho, division, hoa) => {
+    const cacheKey = `group_${month}_${ho}_${division}_${hoa}`;
+    if (elekhaTxnCache[cacheKey]?.loaded || elekhaTxnCache[cacheKey]?.loading) return;
+
+    setElekhaTxnCache(prev => ({
+      ...prev,
+      [cacheKey]: { loading: true, loaded: false, rows: [], error: null }
+    }));
+
+    try {
+      const { data, error: rpcErr } = await supabase.rpc('get_elekha_txns_for_group', {
+        p_month: month,
+        p_ho: ho,
+        p_division: division,
+        p_hoa: hoa,
+        p_limit: 200
+      });
+      if (rpcErr) throw rpcErr;
+      setElekhaTxnCache(prev => ({
+        ...prev,
+        [cacheKey]: { loading: false, loaded: true, rows: data || [], error: null }
+      }));
+    } catch (err) {
+      console.error('Error fetching group transactions:', err);
+      setElekhaTxnCache(prev => ({
+        ...prev,
+        [cacheKey]: { loading: false, loaded: false, rows: [], error: err.message || 'Failed to load transactions' }
+      }));
+    }
+  }, [elekhaTxnCache]);
 
   const fetchUsers = useCallback(async () => {
     try {
@@ -1411,33 +1696,34 @@ export default function App() {
     }
   }, [isLoggedIn, currentUser, activeTab, hasRight]);
 
-  // Build lookup index map for e-Lekha Transactions
+  // Build lookup index map for e-Lekha Budget Summary (~1,471 consolidated HO+HOA rows)
   const elekhaLookupMap = useMemo(() => {
     const map = {};
-    const len = elekhaData.length;
+    const len = elekhaBudgetSummary.length;
     for (let i = 0; i < len; i++) {
-      const row = elekhaData[i];
-      const hoa = String(row.HOA || '').trim();
-      if (!hoa) continue;
-
-      const ho = String(row.HO || '').trim().toLowerCase();
-      const payVal = parseNumber(row['Payment (Rs.)']) + parseNumber(row['Receipt (Rs.)']);
-
-      if (ho) {
-        const key = `${ho}_${hoa}`;
-        if (!map[key]) {
-          map[key] = { total: 0, txns: [] };
-        }
-        map[key].total += payVal;
-        map[key].txns.push(row);
+      const row = elekhaBudgetSummary[i];
+      if (!row.hoa_lower || !row.ho_lower) continue;
+      const key = `${row.ho_lower}_${row.hoa_lower}`;
+      const payVal = Number(row.total_payment || 0) + Number(row.total_receipt || 0);
+      if (!map[key]) {
+        map[key] = {
+          total: 0,
+          txnCount: 0,
+          ho: row.ho,
+          hoa: row.hoa,
+          region: row.region,
+          description: row.description
+        };
       }
+      map[key].total += payVal;
+      map[key].txnCount += Number(row.txn_count || 0);
     }
     return map;
-  }, [elekhaData]);
+  }, [elekhaBudgetSummary]);
 
-  // Helper for cascading filters on e-Lekha
-  const getFilteredElekhaDataForColumn = (excludeColumnName) => {
-    return elekhaData.filter(row => {
+  // Helper for cascading filters on Consolidated e-Lekha (Month + HO + Division + HOA)
+  const getFilteredElekhaDataForColumn = useCallback((excludeColumnName) => {
+    return elekhaConsolidatedData.filter(row => {
       // 0. Allowed Office check
       if (currentUser && currentUser.offices && currentUser.offices.length > 0) {
         const rowOfficeId = getOfficeIdForElekhaRow(row);
@@ -1450,7 +1736,12 @@ export default function App() {
       for (const [colName, selectedSet] of Object.entries(elekhaColumnFilters)) {
         if (colName === excludeColumnName) continue;
         if (selectedSet && selectedSet.size > 0) {
-          const val = (row[colName] === undefined || row[colName] === null) ? '' : String(row[colName]).trim();
+          let val = '';
+          if (colName === 'totalReceipt' || colName === 'totalPayment' || colName === 'netDiff' || colName === 'txnCount') {
+            val = String(row[colName] ?? 0);
+          } else {
+            val = (row[colName] === undefined || row[colName] === null) ? '' : String(row[colName]).trim();
+          }
           if (!selectedSet.has(val)) {
             return false;
           }
@@ -1463,38 +1754,63 @@ export default function App() {
       }
       // 3. DDO Code Filter
       if (filterDdoCode.trim() !== '') {
-        if (String(row['DDO Code']).trim() !== filterDdoCode.trim()) return false;
+        if (!String(row['DDO Code'] || '').includes(filterDdoCode.trim())) return false;
       }
       // 4. HOA Filter
       if (filterHoa.trim() !== '') {
-        if (!String(row.HOA).includes(filterHoa.trim())) return false;
+        if (!String(row.HOA || '').includes(filterHoa.trim())) return false;
       }
       // 5. Global Search
       if (elekhaSearch.trim() !== '') {
         const search = elekhaSearch.toLowerCase();
+        const monthMatch = String(row.Month || '').toLowerCase().includes(search);
         const regMatch = String(row.Region || '').toLowerCase().includes(search);
         const ddoMatch = String(row['DDO Code'] || '').toLowerCase().includes(search);
         const hoMatch = String(row.HO || '').toLowerCase().includes(search);
         const divMatch = String(row.Division || '').toLowerCase().includes(search);
         const hoaMatch = String(row.HOA || '').toLowerCase().includes(search);
         const descMatch = String(row.Description || '').toLowerCase().includes(search);
-        const teMatch = String(row['TE Number'] || '').toLowerCase().includes(search);
-        if (!regMatch && !ddoMatch && !hoMatch && !divMatch && !hoaMatch && !descMatch && !teMatch) return false;
+        if (!monthMatch && !regMatch && !ddoMatch && !hoMatch && !divMatch && !hoaMatch && !descMatch) return false;
       }
       return true;
     });
-  };
+  }, [elekhaConsolidatedData, currentUser, getOfficeIdForElekhaRow, isOfficeAllowed, elekhaColumnFilters, filterRegion, filterDdoCode, filterHoa, elekhaSearch]);
 
-  // e-Lekha filtered data (computed locally in React)
+  // Consolidated e-Lekha filtered data (computed locally over ~2,817 summary rows)
   const filteredElekhaData = useMemo(() => {
     return getFilteredElekhaDataForColumn('');
-  }, [elekhaData, filterRegion, filterDdoCode, filterHoa, elekhaSearch, elekhaColumnFilters]);
+  }, [getFilteredElekhaDataForColumn]);
 
-  // e-Lekha Paginated Data
+  // Consolidated e-Lekha Paginated Data
   const paginatedElekhaData = useMemo(() => {
     const start = elekhaPage * elekhaRowsPerPage;
     return filteredElekhaData.slice(start, start + elekhaRowsPerPage);
   }, [filteredElekhaData, elekhaPage, elekhaRowsPerPage]);
+
+  // Dropdown options for Detailed e-Lekha mode derived from consolidated summary (0 extra DB queries)
+  const elekhaDetailFilterOptions = useMemo(() => {
+    const months = new Set();
+    const regions = new Set();
+    const hos = new Set();
+    const divisions = new Set();
+    elekhaConsolidatedData.forEach(r => {
+      if (currentUser && currentUser.offices && currentUser.offices.length > 0) {
+        const rowOfficeId = getOfficeIdForElekhaRow(r);
+        if (!isOfficeAllowed(rowOfficeId, r.HO)) return;
+      }
+      if (r.Month) months.add(r.Month);
+      if (r.Region) regions.add(r.Region);
+      if (r.HO) hos.add(r.HO);
+      if (r.Division) divisions.add(r.Division);
+    });
+    const sortedMonths = getSortedUniqueMonths(Array.from(months).map(m => ({ Month: m })));
+    return {
+      months: sortedMonths,
+      regions: Array.from(regions).sort(),
+      hos: Array.from(hos).sort(),
+      divisions: Array.from(divisions).sort()
+    };
+  }, [elekhaConsolidatedData, currentUser, getOfficeIdForElekhaRow, isOfficeAllowed]);
 
   // Budget filtered data (computed locally in React)
   // Mapped Budget Data containing calculated fields and virtual rows (pre-filter)
@@ -1517,7 +1833,8 @@ export default function App() {
       const key = `${unitName.toLowerCase()}_${hoa.toLowerCase()}`;
       const lookup = elekhaLookupMap[key];
       const eLekhaConsumedVal = lookup ? lookup.total : 0;
-      const hasElekhaTxns = (lookup && lookup.txns && lookup.txns.length > 0) || false;
+      const elekhaTxnCount = lookup ? (lookup.txnCount || 0) : 0;
+      const hasElekhaTxns = elekhaTxnCount > 0;
 
       const aptAllotedVal = parseNumber(row['APT Alloted']);
       const aptConsumedVal = parseNumber(row['APT Consumed']);
@@ -1540,7 +1857,8 @@ export default function App() {
         'APT Consumed %': aptPctVal,
         'e-Lekha Consumed %': elekhaPctVal,
         'isScheme': isScheme,
-        'hasAnyData': hasAnyData
+        'hasAnyData': hasAnyData,
+        'elekhaTxnCount': elekhaTxnCount
       };
     }).filter(row => row.hasAnyData);
 
@@ -1561,59 +1879,44 @@ export default function App() {
       }
     });
 
-    // 4. Find virtual rows from e-Lekha
-    const virtualRowsMap = {};
-    const len = elekhaData.length;
-    for (let i = 0; i < len; i++) {
-      const row = elekhaData[i];
-      const hoa = String(row.HOA || '').trim();
-      if (!hoa.startsWith('3201') && !hoa.startsWith('5201')) continue;
-      const ho = String(row.HO || '').trim();
-      if (!ho) continue;
+    // 4. Find virtual rows from consolidated e-Lekha summary (3201 / 5201 HOAs not in Budget table)
+    const virtualRows = elekhaBudgetSummary
+      .map(sRow => {
+        const hoa = String(sRow.hoa || '').trim();
+        if (!hoa.startsWith('3201') && !hoa.startsWith('5201')) return null;
+        const ho = String(sRow.ho || '').trim();
+        if (!ho) return null;
 
-      const key = `${ho.toLowerCase()}_${hoa.toLowerCase()}`;
-      if (existingBudgetKeys.has(key)) continue;
+        const key = `${ho.toLowerCase()}_${hoa.toLowerCase()}`;
+        if (existingBudgetKeys.has(key)) return null;
 
-      if (!virtualRowsMap[key]) {
-        virtualRowsMap[key] = {
-          ho,
-          hoa,
-          description: row.Description || '',
-          payment: 0,
-          region: row.Region || '',
-          txnCount: 0
-        };
-      }
-      virtualRowsMap[key].payment += (parseNumber(row['Payment (Rs.)']) + parseNumber(row['Receipt (Rs.)']));
-      virtualRowsMap[key].txnCount += 1;
-    }
-
-    const virtualRows = Object.values(virtualRowsMap)
-      .map(vRow => {
-        const lookupInfo = unitToInfoMap[vRow.ho.toLowerCase()] || {};
-        // Ignore the office which does not have Office ID in the budget report
+        const lookupInfo = unitToInfoMap[ho.toLowerCase()] || {};
         if (!lookupInfo.officeId || lookupInfo.officeId.trim() === '') {
           return null;
         }
-        const vIsScheme = activeSchemeHoaSet.has(vRow.hoa) || Array.from(activeSchemeHoaSet).some(s => vRow.hoa.startsWith(s) || s.startsWith(vRow.hoa));
-        const vHasAnyData = vRow.payment !== 0 || (vRow.txnCount && vRow.txnCount > 0);
-        if (!vHasAnyData) return null;
+
+        const payment = Number(sRow.total_payment || 0) + Number(sRow.total_receipt || 0);
+        const txnCount = Number(sRow.txn_count || 0);
+        if (payment === 0 && txnCount <= 0) return null;
+
+        const vIsScheme = activeSchemeHoaSet.has(hoa) || Array.from(activeSchemeHoaSet).some(s => hoa.startsWith(s) || s.startsWith(hoa));
 
         return {
           'Office ID': lookupInfo.officeId,
-          'Name of Unit (HO/Division)': vRow.ho,
-          'Region': lookupInfo.region || vRow.region || '',
-          'HOA': vRow.hoa,
-          'Description': vRow.description,
+          'Name of Unit (HO/Division)': ho,
+          'Region': lookupInfo.region || sRow.region || '',
+          'HOA': hoa,
+          'Description': sRow.description || '',
           'APT Alloted': 0,
           'APT Consumed': 0,
-          'e-lekha Consumed': vRow.payment,
-          'Diff. (APT - e-Lekha)': 0 - vRow.payment,
-          'Balance': balanceType === 'elekha' ? (0 - vRow.payment) : 0,
+          'e-lekha Consumed': payment,
+          'Diff. (APT - e-Lekha)': 0 - payment,
+          'Balance': balanceType === 'elekha' ? (0 - payment) : 0,
           'APT Consumed %': 0,
           'e-Lekha Consumed %': 0,
           'isScheme': vIsScheme,
-          'hasAnyData': true
+          'hasAnyData': true,
+          'elekhaTxnCount': txnCount
         };
       })
       .filter(Boolean);
@@ -1629,21 +1932,7 @@ export default function App() {
       const hoaB = String(b['HOA'] || '').trim();
       return hoaA.localeCompare(hoaB, undefined, { numeric: true });
     });
-  }, [budgetData, elekhaLookupMap, elekhaData, schemeHoaList, balanceType]);
-
-  // Region dropdown for Budget = unique values of the table's "Region" column
-  const budgetRegionOptions = useMemo(() => {
-    const set = new Set();
-    mappedBudgetData.forEach(row => {
-      const r = String(row.Region || '').trim();
-      if (!r) return;
-      if (currentUser && currentUser.offices && currentUser.offices.length > 0) {
-        if (!isOfficeAllowed(row['Office ID'], row['Name of Unit (HO/Division)'])) return;
-      }
-      set.add(r);
-    });
-    return Array.from(set).sort();
-  }, [mappedBudgetData, currentUser, isOfficeAllowed]);
+  }, [budgetData, elekhaLookupMap, elekhaBudgetSummary, schemeHoaList, balanceType]);
 
   // Helper to resolve Object Head for any budget row
   const getObjectHeadForRow = useCallback((row) => {
@@ -1698,12 +1987,7 @@ export default function App() {
         }
       }
 
-      // 1. Region filter
-      if (budgetRegion !== 'All' && row.Region !== budgetRegion) {
-        return false;
-      }
-
-      // 2. Search filter (searches by Name of Unit, Office ID, HOA, Description, Region)
+      // 1. Search filter (searches by Name of Unit, Office ID, HOA, Description, Region)
       if (budgetSearch.trim() !== '') {
         const search = budgetSearch.toLowerCase();
         const unitMatch = String(row['Name of Unit (HO/Division)'] || '').toLowerCase().includes(search);
@@ -1714,15 +1998,7 @@ export default function App() {
         if (!unitMatch && !idMatch && !hoaMatch && !descMatch && !regionMatch) return false;
       }
 
-      // 3. Status filter (based on APT Consumed %)
-      if (budgetFilterStatus !== 'All') {
-        const pct = row['APT Consumed %'];
-        if (budgetFilterStatus === 'Over' && pct <= 100) return false;
-        if (budgetFilterStatus === 'Warning' && (pct < 85 || pct > 100)) return false;
-        if (budgetFilterStatus === 'Safe' && pct >= 85) return false;
-      }
-
-      // 4. Custom percentage search
+      // 2. Custom percentage search
       if (pctSearchVal.trim() !== '') {
         const targetPct = parseFloat(pctSearchVal);
         if (!isNaN(targetPct)) {
@@ -1733,7 +2009,7 @@ export default function App() {
         }
       }
 
-      // 5. Analysis filter (if active)
+      // 3. Analysis filter (if active)
       if (isAnalysisMode && selectedAnalysisType !== 'all') {
         const aptAllotedVal = row['APT Alloted'];
         const aptConsumedVal = row['APT Consumed'];
@@ -1748,7 +2024,7 @@ export default function App() {
         }
       }
 
-      // 6. Column filters (checks for selected values, excluding active column)
+      // 4. Column filters (checks for selected values, excluding active column)
       for (const [colName, selectedSet] of Object.entries(budgetColumnFilters)) {
         if (colName === excludeColumnName) continue;
         if (selectedSet && selectedSet.size > 0) {
@@ -1764,7 +2040,7 @@ export default function App() {
         }
       }
 
-      // 7. Scheme / Non-Scheme Fund filter
+      // 5. Scheme / Non-Scheme Fund filter
       if (fundFilter === 'scheme' && !row.isScheme) {
         return false;
       }
@@ -1772,7 +2048,7 @@ export default function App() {
         return false;
       }
 
-      // 8. Object Head filter
+      // 6. Object Head filter
       if (excludeColumnName !== 'Object Head' && budgetObjectHead !== 'All') {
         const head = getObjectHeadForRow(row);
         const hoaStr = String(row.HOA || '').trim();
@@ -1799,7 +2075,6 @@ export default function App() {
       }
     });
 
-    // Fallback to mappedBudgetData if rows is empty
     if (headsMap.size === 0) {
       mappedBudgetData.forEach(row => {
         const head = getObjectHeadForRow(row);
@@ -1815,7 +2090,7 @@ export default function App() {
       if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
       return a.code.localeCompare(b.code);
     });
-  }, [mappedBudgetData, budgetSearch, budgetRegion, budgetFilterStatus, budgetColumnFilters, pctSearchVal, pctSearchType, isAnalysisMode, selectedAnalysisType, fundFilter, currentUser, isOfficeAllowed, getObjectHeadForRow]);
+  }, [mappedBudgetData, budgetSearch, budgetColumnFilters, pctSearchVal, pctSearchType, isAnalysisMode, selectedAnalysisType, fundFilter, currentUser, isOfficeAllowed, getObjectHeadForRow]);
 
   // If active budgetObjectHead is not in the new available list, reset to 'All'
   useEffect(() => {
@@ -1830,7 +2105,52 @@ export default function App() {
   // Budget filtered data (computed locally in React)
   const filteredBudgetData = useMemo(() => {
     return getFilteredDataForColumn('');
-  }, [mappedBudgetData, budgetSearch, budgetRegion, budgetFilterStatus, budgetColumnFilters, pctSearchVal, pctSearchType, isAnalysisMode, selectedAnalysisType, fundFilter, budgetObjectHead]);
+  }, [mappedBudgetData, budgetSearch, budgetColumnFilters, pctSearchVal, pctSearchType, isAnalysisMode, selectedAnalysisType, fundFilter, budgetObjectHead]);
+
+  // Consolidated Budget Data grouped by Office (default view)
+  const consolidatedBudgetData = useMemo(() => {
+    const officeMap = {};
+    filteredBudgetData.forEach(row => {
+      const officeId = String(row['Office ID'] || '').trim();
+      const unitName = String(row['Name of Unit (HO/Division)'] || '').trim();
+      const key = `${officeId}||${unitName.toLowerCase()}`;
+      if (!officeMap[key]) {
+        officeMap[key] = {
+          officeKey: key,
+          'Office ID': officeId,
+          'Name of Unit (HO/Division)': unitName,
+          'Region': row['Region'] || '',
+          'APT Alloted': 0,
+          'APT Consumed': 0,
+          'e-lekha Consumed': 0,
+          'Diff. (APT - e-Lekha)': 0,
+          'Balance': 0,
+          hoaCount: 0,
+          items: []
+        };
+      }
+      const grp = officeMap[key];
+      grp['APT Alloted'] += row['APT Alloted'] || 0;
+      grp['APT Consumed'] += row['APT Consumed'] || 0;
+      grp['e-lekha Consumed'] += row['e-lekha Consumed'] || 0;
+      grp['Diff. (APT - e-Lekha)'] += row['Diff. (APT - e-Lekha)'] || 0;
+      grp['Balance'] += row['Balance'] || 0;
+      grp.hoaCount += 1;
+      grp.items.push(row);
+    });
+
+    return Object.values(officeMap)
+      .map(grp => ({
+        ...grp,
+        'APT Consumed %': grp['APT Alloted'] > 0 ? (grp['APT Consumed'] / grp['APT Alloted']) * 100 : 0,
+        'e-Lekha Consumed %': grp['APT Alloted'] > 0 ? (grp['e-lekha Consumed'] / grp['APT Alloted']) * 100 : 0
+      }))
+      .sort((a, b) => {
+        const uA = String(a['Name of Unit (HO/Division)'] || '').trim().toLowerCase();
+        const uB = String(b['Name of Unit (HO/Division)'] || '').trim().toLowerCase();
+        return uA.localeCompare(uB, undefined, { sensitivity: 'base', numeric: true });
+      });
+  }, [filteredBudgetData]);
 
   // Base filtered budget data before Scheme Only filter is applied
   const baseFilteredBudgetData = useMemo(() => {
@@ -1838,7 +2158,6 @@ export default function App() {
       if (currentUser && currentUser.offices && currentUser.offices.length > 0) {
         if (!isOfficeAllowed(row['Office ID'], row['Name of Unit (HO/Division)'])) return false;
       }
-      if (budgetRegion !== 'All' && row.Region !== budgetRegion) return false;
       if (budgetSearch.trim() !== '') {
         const search = budgetSearch.toLowerCase();
         const unitMatch = String(row['Name of Unit (HO/Division)'] || '').toLowerCase().includes(search);
@@ -1847,12 +2166,6 @@ export default function App() {
         const descMatch = String(row.Description || '').toLowerCase().includes(search);
         const regionMatch = String(row.Region || '').toLowerCase().includes(search);
         if (!unitMatch && !idMatch && !hoaMatch && !descMatch && !regionMatch) return false;
-      }
-      if (budgetFilterStatus !== 'All') {
-        const pct = row['APT Consumed %'];
-        if (budgetFilterStatus === 'Over' && pct <= 100) return false;
-        if (budgetFilterStatus === 'Warning' && (pct < 85 || pct > 100)) return false;
-        if (budgetFilterStatus === 'Safe' && pct >= 85) return false;
       }
       if (budgetObjectHead !== 'All') {
         const head = getObjectHeadForRow(row);
@@ -1863,7 +2176,7 @@ export default function App() {
       }
       return true;
     });
-  }, [mappedBudgetData, currentUser, isOfficeAllowed, budgetRegion, budgetSearch, budgetFilterStatus, budgetObjectHead, getObjectHeadForRow]);
+  }, [mappedBudgetData, currentUser, isOfficeAllowed, budgetSearch, budgetObjectHead, getObjectHeadForRow]);
 
   // Scheme Fund and Non-Scheme Fund KPI summary (single line)
   const schemeFundKpis = useMemo(() => {
@@ -1911,11 +2224,13 @@ export default function App() {
     };
   }, [baseFilteredBudgetData, schemeConsumedSource]);
 
-  // Budget Paginated Data
+  // Budget Paginated Data (switches between Consolidated Office rows & Detailed HOA rows)
+  const activeBudgetRows = budgetViewMode === 'consolidated' ? consolidatedBudgetData : filteredBudgetData;
+
   const paginatedBudgetData = useMemo(() => {
     const start = budgetPage * budgetRowsPerPage;
-    return filteredBudgetData.slice(start, start + budgetRowsPerPage);
-  }, [filteredBudgetData, budgetPage, budgetRowsPerPage]);
+    return activeBudgetRows.slice(start, start + budgetRowsPerPage);
+  }, [activeBudgetRows, budgetPage, budgetRowsPerPage]);
 
   // Extract report date for the Budget tab
   const budgetReportDate = useMemo(() => {
@@ -1955,8 +2270,21 @@ export default function App() {
     };
   }, [filteredBudgetData, balanceType]);
 
-  // e-Lekha tab KPI metrics summary (the 6 stats)
+  // e-Lekha tab KPI metrics summary (switches cleanly between Consolidated & Detailed server-side KPIs)
   const elekhaKpis = useMemo(() => {
+    if (elekhaViewMode === 'detailed') {
+      const totalReceipts = elekhaDetailedKpis.totalReceipts || 0;
+      const totalPayments = elekhaDetailedKpis.totalPayments || 0;
+      return {
+        totalReceipts,
+        totalPayments,
+        diff: totalReceipts - totalPayments,
+        numHoas: elekhaFilterOptionsFallback(elekhaConsolidatedData, 'HOA', elekhaDetailHo, elekhaDetailDivision, filterRegion),
+        numHos: elekhaDetailHo !== 'All' ? 1 : elekhaDetailFilterOptions.hos.length,
+        numDivs: elekhaDetailDivision !== 'All' ? 1 : elekhaDetailFilterOptions.divisions.length
+      };
+    }
+
     let totalReceipts = 0;
     let totalPayments = 0;
     const uniqueHoasFiltered = new Set();
@@ -1964,8 +2292,8 @@ export default function App() {
     const uniqueDivsFiltered = new Set();
 
     filteredElekhaData.forEach(row => {
-      totalReceipts += parseNumber(row['Receipt (Rs.)']);
-      totalPayments += parseNumber(row['Payment (Rs.)']);
+      totalReceipts += Number(row.totalReceipt || 0);
+      totalPayments += Number(row.totalPayment || 0);
       if (row.HOA) uniqueHoasFiltered.add(String(row.HOA).trim());
       if (row.HO) uniqueHosFiltered.add(String(row.HO).trim());
       if (row.Division) uniqueDivsFiltered.add(String(row.Division).trim());
@@ -1981,17 +2309,29 @@ export default function App() {
       numHos: uniqueHosFiltered.size,
       numDivs: uniqueDivsFiltered.size
     };
-  }, [filteredElekhaData]);
+  }, [elekhaViewMode, elekhaDetailedKpis, filteredElekhaData, elekhaConsolidatedData, elekhaDetailHo, elekhaDetailDivision, filterRegion, elekhaDetailFilterOptions]);
 
-  // Dynamic Statistics derived from full dataset
+  function elekhaFilterOptionsFallback(rows, field, hoFilter, divFilter, regFilter) {
+    const s = new Set();
+    rows.forEach(r => {
+      if (regFilter && regFilter !== 'All' && r.Region !== regFilter) return;
+      if (hoFilter && hoFilter !== 'All' && r.HO !== hoFilter) return;
+      if (divFilter && divFilter !== 'All' && r.Division !== divFilter) return;
+      if (r[field]) s.add(String(r[field]).trim());
+    });
+    return s.size;
+  }
+
+  // Dynamic Statistics derived from active dataset
   const datasetStats = useMemo(() => {
-    if (elekhaData.length === 0) return { rows: 0, hoas: 0, HOs: 0, divisions: 0, regions: 0 };
+    const sourceRows = elekhaData.length > 0 ? elekhaData : elekhaConsolidatedData;
+    if (sourceRows.length === 0) return { rows: 0, hoas: 0, hos: 0, divisions: 0, regions: 0 };
     const hoas = new Set();
     const hos = new Set();
     const divisions = new Set();
     const regions = new Set();
 
-    elekhaData.forEach(row => {
+    sourceRows.forEach(row => {
       if (row.HOA) hoas.add(String(row.HOA).trim());
       if (row.HO) hos.add(String(row.HO).trim());
       if (row.Division) divisions.add(String(row.Division).trim());
@@ -1999,13 +2339,13 @@ export default function App() {
     });
 
     return {
-      rows: elekhaData.length,
+      rows: sourceRows.length,
       hoas: hoas.size,
       hos: hos.size,
       divisions: divisions.size,
       regions: regions.size
     };
-  }, [elekhaData]);
+  }, [elekhaData, elekhaConsolidatedData]);
 
   // Analysis Statistics
   const analysisStats = useMemo(() => {
@@ -2014,7 +2354,9 @@ export default function App() {
     let noAllotCount = 0, noAllotConsumed = 0;
 
     mappedBudgetData.forEach(row => {
-      if (budgetRegion !== 'All' && row.Region !== budgetRegion) return;
+      if (currentUser && currentUser.offices && currentUser.offices.length > 0) {
+        if (!isOfficeAllowed(row['Office ID'], row['Name of Unit (HO/Division)'])) return;
+      }
       if (budgetSearch.trim() !== '') {
         const search = budgetSearch.toLowerCase();
         const unitMatch = String(row['Name of Unit (HO/Division)'] || '').toLowerCase().includes(search);
@@ -2052,7 +2394,7 @@ export default function App() {
       underCount, underAllotted, underConsumed,
       noAllotCount, noAllotConsumed
     };
-  }, [mappedBudgetData, budgetRegion, budgetSearch]);
+  }, [mappedBudgetData, currentUser, isOfficeAllowed, budgetSearch]);
 
   // Aggregated Budget Chart Data
   const budgetChartData = useMemo(() => {
@@ -2508,6 +2850,9 @@ export default function App() {
     setCurrentUser(null);
     setIsLoggedIn(false);
     localStorage.removeItem('cebar_user');
+    setElekhaDetailedRows([]);
+    setElekhaDetailedTotal(0);
+    setSqlMigrationWarning('');
     setActiveTab('budget');
   };
 
@@ -2984,6 +3329,21 @@ export default function App() {
         throw new Error(`Failed to save report date metadata: ${metaError.message}`);
       }
 
+      // 5. Refresh materialized summary views when e-Lekha changes
+      if (syncTable === 'e-Lekha') {
+        setSyncProgress('Refreshing consolidated summary views...');
+        const { error: refreshErr } = await supabase.rpc('refresh_elekha_summaries');
+        if (refreshErr) {
+          console.warn('Could not refresh materialized views automatically:', refreshErr);
+        }
+      }
+
+      // Invalidate local session caches so tabs reload updated summaries
+      setBudgetLoaded(false);
+      setElekhaConsolidatedLoaded(false);
+      setRevenueLoadedKey('');
+      setElekhaTxnCache({});
+
       setSyncProgress('Upload complete! Finalizing synchronization...');
       setSyncSuccess(true);
 
@@ -3030,18 +3390,19 @@ export default function App() {
     return () => document.removeEventListener('click', close);
   }, [exportMenuOpen, elekhaExportMenuOpen, revenueExportMenuOpen]);
 
-  // PDF Export for Budget Report (opens print dialog -> "Save as PDF")
+  // PDF Export for Budget Report (exports Consolidated Offices or Detailed HOA rows)
   const handleExportBudgetPDF = () => {
     const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const num = (v) => (typeof v === 'number' ? v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : esc(v || '–'));
     const pct = (v) => (typeof v === 'number' ? v.toFixed(2) + '%' : esc(v || '0.00%'));
-    const rowsHtml = filteredBudgetData.map(r => `
+    const isConsol = budgetViewMode === 'consolidated';
+    const sourceRows = isConsol ? consolidatedBudgetData : filteredBudgetData;
+    const rowsHtml = sourceRows.map(r => `
       <tr>
         <td>${esc(r['Office ID'])}</td>
         <td>${esc(r['Name of Unit (HO/Division)'])}</td>
         <td>${esc(r['Region'])}</td>
-        <td>${esc(r['HOA'])}</td>
-        <td>${esc(r['Description'])}</td>
+        ${isConsol ? `<td class="n">${esc(r.hoaCount)}</td>` : `<td>${esc(r['HOA'])}</td><td>${esc(r['Description'])}</td>`}
         <td class="n">${num(r['APT Alloted'])}</td>
         <td class="n">${num(r['APT Consumed'])}</td>
         <td class="n">${num(r['e-lekha Consumed'])}</td>
@@ -3064,10 +3425,10 @@ export default function App() {
         td.n { text-align: right; white-space: nowrap; }
         tr:nth-child(even) td { background: #f5f3ff; }
       </style></head><body>
-      <h1>Office Budget Utilization Summary</h1>
-      <p>${filteredBudgetData.length} records • Generated ${new Date().toLocaleString('en-IN')}</p>
+      <h1>Office Budget Utilization Summary (${isConsol ? 'Consolidated by Office' : 'Detailed'})</h1>
+      <p>${sourceRows.length} records • Generated ${new Date().toLocaleString('en-IN')}</p>
       <table><thead><tr>
-        <th>Office ID</th><th>Name of Unit</th><th>Region</th><th>HOA</th><th>Description</th>
+        <th>Office ID</th><th>Name of Unit</th><th>Region</th>${isConsol ? '<th>HOAs</th>' : '<th>HOA</th><th>Description</th>'}
         <th>APT Alloted</th><th>APT Consumed</th><th>e-Lekha Consumed</th><th>Diff.</th><th>Balance</th><th>APT %</th><th>e-Lekha %</th>
       </tr></thead><tbody>${rowsHtml}</tbody></table>
       <script>window.onload = function () { setTimeout(function () { window.print(); }, 300); };<\/script>
@@ -3078,27 +3439,25 @@ export default function App() {
   // CSV Export for Budget Report
   const handleExportBudgetCSV = () => {
     const csvRows = [];
-    const header = [
-      'Office ID', 'Name of Unit (HO/Division)', 'Region', 'HOA', 'Description',
-      'APT Alloted', 'APT Consumed', 'e-lekha Consumed', 'Diff. (APT - e-Lekha)', 'Balance',
-      'APT Consumed %', 'e-Lekha Consumed %'
-    ];
+    const isConsol = budgetViewMode === 'consolidated';
+    const sourceRows = isConsol ? consolidatedBudgetData : filteredBudgetData;
+    const header = isConsol
+      ? ['Office ID', 'Name of Unit (HO/Division)', 'Region', 'HOAs', 'APT Alloted', 'APT Consumed', 'e-lekha Consumed', 'Diff. (APT - e-Lekha)', 'Balance', 'APT Consumed %', 'e-Lekha Consumed %']
+      : ['Office ID', 'Name of Unit (HO/Division)', 'Region', 'HOA', 'Description', 'APT Alloted', 'APT Consumed', 'e-lekha Consumed', 'Diff. (APT - e-Lekha)', 'Balance', 'APT Consumed %', 'e-Lekha Consumed %'];
     csvRows.push(header.map(h => `"${h.replace(/"/g, '""')}"`).join(','));
 
-    filteredBudgetData.forEach(row => {
-      const line = [
-        row['Office ID'], row['Name of Unit (HO/Division)'], row['Region'], row['HOA'], row['Description'],
-        row['APT Alloted'], row['APT Consumed'], row['e-lekha Consumed'], row['Diff. (APT - e-Lekha)'], row['Balance'],
-        row['APT Consumed %'], row['e-Lekha Consumed %']
-      ];
-      csvRows.push(line.map(val => `"${String(val || '').replace(/"/g, '""')}"`).join(','));
+    sourceRows.forEach(row => {
+      const line = isConsol
+        ? [row['Office ID'], row['Name of Unit (HO/Division)'], row['Region'], row.hoaCount, row['APT Alloted'], row['APT Consumed'], row['e-lekha Consumed'], row['Diff. (APT - e-Lekha)'], row['Balance'], row['APT Consumed %'], row['e-Lekha Consumed %']]
+        : [row['Office ID'], row['Name of Unit (HO/Division)'], row['Region'], row['HOA'], row['Description'], row['APT Alloted'], row['APT Consumed'], row['e-lekha Consumed'], row['Diff. (APT - e-Lekha)'], row['Balance'], row['APT Consumed %'], row['e-Lekha Consumed %']];
+      csvRows.push(line.map(val => `"${String(val ?? '').replace(/"/g, '""')}"`).join(','));
     });
 
     const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', `Budget_Report_Export.csv`);
+    link.setAttribute('download', isConsol ? 'Budget_Consolidated_Export.csv' : 'Budget_Detailed_Export.csv');
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -3106,31 +3465,122 @@ export default function App() {
 
   // Excel Export for Budget Report
   const handleExportBudgetExcel = () => {
-    const exportData = filteredBudgetData.map(row => ({
-      'Office ID': row['Office ID'] || '–',
-      'Name of Unit (HO/Division)': row['Name of Unit (HO/Division)'] || '–',
-      'Region': row['Region'] || '–',
-      'HOA': row['HOA'] || '–',
-      'Description': row['Description'] || '–',
-      'APT Alloted': row['APT Alloted'] ?? 0,
-      'APT Consumed': row['APT Consumed'] ?? 0,
-      'e-Lekha Consumed': row['e-lekha Consumed'] ?? 0,
-      'Diff. (APT - e-Lekha)': row['Diff. (APT - e-Lekha)'] ?? 0,
-      'Balance': row['Balance'] ?? 0,
-      'APT Consumed %': typeof row['APT Consumed %'] === 'number' ? (row['APT Consumed %'].toFixed(2) + '%') : (row['APT Consumed %'] || '0.00%'),
-      'e-Lekha Consumed %': typeof row['e-Lekha Consumed %'] === 'number' ? (row['e-Lekha Consumed %'].toFixed(2) + '%') : (row['e-Lekha Consumed %'] || '0.00%')
-    }));
+    const isConsol = budgetViewMode === 'consolidated';
+    const sourceRows = isConsol ? consolidatedBudgetData : filteredBudgetData;
+    const exportData = sourceRows.map(row => {
+      const base = {
+        'Office ID': row['Office ID'] || '–',
+        'Name of Unit (HO/Division)': row['Name of Unit (HO/Division)'] || '–',
+        'Region': row['Region'] || '–'
+      };
+      if (isConsol) {
+        base['No. of HOAs'] = row.hoaCount ?? 0;
+      } else {
+        base['HOA'] = row['HOA'] || '–';
+        base['Description'] = row['Description'] || '–';
+      }
+      base['APT Alloted'] = row['APT Alloted'] ?? 0;
+      base['APT Consumed'] = row['APT Consumed'] ?? 0;
+      base['e-Lekha Consumed'] = row['e-lekha Consumed'] ?? 0;
+      base['Diff. (APT - e-Lekha)'] = row['Diff. (APT - e-Lekha)'] ?? 0;
+      base['Balance'] = row['Balance'] ?? 0;
+      base['APT Consumed %'] = typeof row['APT Consumed %'] === 'number' ? (row['APT Consumed %'].toFixed(2) + '%') : (row['APT Consumed %'] || '0.00%');
+      base['e-Lekha Consumed %'] = typeof row['e-Lekha Consumed %'] === 'number' ? (row['e-Lekha Consumed %'].toFixed(2) + '%') : (row['e-Lekha Consumed %'] || '0.00%');
+      return base;
+    });
 
     const worksheet = XLSX.utils.json_to_sheet(exportData);
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Budget Report');
-    XLSX.writeFile(workbook, 'Budget_Report_Export.xlsx');
+    XLSX.utils.book_append_sheet(workbook, worksheet, isConsol ? 'Budget Consolidated' : 'Budget Report');
+    XLSX.writeFile(workbook, isConsol ? 'Budget_Consolidated_Export.xlsx' : 'Budget_Detailed_Export.xlsx');
+  };
+
+  // Helper to fetch matching detailed e-Lekha rows on-demand only when exporting in Detailed mode
+  const fetchAllDetailedElekhaForExport = async (maxRows = 10000) => {
+    let allowedHos = null;
+    if (currentUser && currentUser.offices && currentUser.offices.length > 0) {
+      const hoNames = new Set();
+      officeMapping.forEach(m => {
+        const id = String(m['Office ID'] || m['office_id'] || '').trim();
+        const name = String(m['Office Name'] || m['office_name'] || '').trim().toLowerCase();
+        if (id && name && currentUser.offices.includes(id)) {
+          hoNames.add(name);
+        }
+      });
+      allowedHos = Array.from(hoNames);
+    }
+
+    const collected = [];
+    const pageSize = 1000;
+    const totalToFetch = Math.min(elekhaDetailedTotal || maxRows, maxRows);
+    for (let offset = 0; offset < totalToFetch; offset += pageSize) {
+      const { data, error: rpcErr } = await supabase.rpc('get_elekha_detailed_page', {
+        p_search: elekhaDebouncedSearch || '',
+        p_month: elekhaDetailMonth || 'All',
+        p_region: filterRegion || 'All',
+        p_ddo: filterDdoCode.trim() || '',
+        p_ho: elekhaDetailHo || 'All',
+        p_division: elekhaDetailDivision || 'All',
+        p_hoa: filterHoa.trim() || '',
+        p_allowed_hos: allowedHos,
+        p_limit: pageSize,
+        p_offset: offset
+      });
+      if (rpcErr) throw rpcErr;
+      const rows = Array.isArray(data?.rows) ? data.rows.map(enrichElekhaRow) : [];
+      collected.push(...rows);
+      if (rows.length < pageSize) break;
+    }
+    return collected;
   };
 
   // PDF Export for e-Lekha Transactions Table
-  const handleExportElekhaPDF = () => {
+  const handleExportElekhaPDF = async () => {
     const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const rowsHtml = filteredElekhaData.map(r => `
+    const num = (v) => (typeof v === 'number' ? v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : esc(v || '–'));
+    const isConsol = elekhaViewMode === 'consolidated';
+    const w = window.open('', '_blank');
+    if (!w) { alert('Please allow pop-ups to export the PDF.'); return; }
+
+    if (isConsol) {
+      const rowsHtml = filteredElekhaData.map(r => `
+        <tr>
+          <td>${esc(r['Month'])}</td>
+          <td>${esc(r['Region'])}</td>
+          <td>${esc(r['DDO Code'])}</td>
+          <td>${esc(r['HO'])}</td>
+          <td>${esc(r['Division'])}</td>
+          <td>${esc(r['HOA'])}</td>
+          <td>${esc(r['Description'])}</td>
+          <td style="text-align:right;">${esc(r.txnCount)}</td>
+          <td style="text-align:right;">${num(r.totalReceipt)}</td>
+          <td style="text-align:right;">${num(r.totalPayment)}</td>
+          <td style="text-align:right;">${num(r.netDiff)}</td>
+        </tr>`).join('');
+      w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>e-Lekha Consolidated Report</title>
+        <style>
+          @page { size: A4 landscape; margin: 10mm; }
+          body { font-family: Arial, sans-serif; color: #1e1b4b; }
+          h1 { font-size: 16px; margin: 0 0 4px; color: #6d28d9; }
+          p { font-size: 10px; margin: 0 0 10px; color: #475569; }
+          table { width: 100%; border-collapse: collapse; font-size: 8px; }
+          th { background: #6d28d9; color: #fff; padding: 4px; text-align: left; }
+          td { padding: 4px; border-bottom: 1px solid #e2e8f0; }
+          tr:nth-child(even) td { background: #f5f3ff; }
+        </style></head><body>
+        <h1>e-Lekha Consolidated Summary (Month + HO + Division + HOA)</h1>
+        <p>${filteredElekhaData.length} consolidated rows • Generated ${new Date().toLocaleString('en-IN')}</p>
+        <table><thead><tr>
+          <th>Month</th><th>Region</th><th>DDO Code</th><th>HO</th><th>Division</th><th>HOA</th><th>Description</th><th>Txns</th><th>Receipts</th><th>Payments</th><th>Net Diff</th>
+        </tr></thead><tbody>${rowsHtml}</tbody></table>
+        <script>window.onload = function () { setTimeout(function () { window.print(); }, 300); };<\/script>
+        </body></html>`);
+      w.document.close();
+      return;
+    }
+
+    const detailedRows = await fetchAllDetailedElekhaForExport(2500);
+    const rowsHtml = detailedRows.map(r => `
       <tr>
         <td>${esc(r['TE Number'])}</td>
         <td>${esc(r['Txn Date'])}</td>
@@ -3145,8 +3595,6 @@ export default function App() {
         <td style="text-align:right;">${esc(r['Payment (Rs.)'])}</td>
         <td>${esc(r['Remark'])}</td>
       </tr>`).join('');
-    const w = window.open('', '_blank');
-    if (!w) { alert('Please allow pop-ups to export the PDF.'); return; }
     w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>e-Lekha Transactions Report</title>
       <style>
         @page { size: A4 landscape; margin: 10mm; }
@@ -3159,7 +3607,7 @@ export default function App() {
         tr:nth-child(even) td { background: #f5f3ff; }
       </style></head><body>
       <h1>e-Lekha Transactions Report</h1>
-      <p>${filteredElekhaData.length} records • Generated ${new Date().toLocaleString('en-IN')}</p>
+      <p>${detailedRows.length} of ${elekhaDetailedTotal} matching records • Generated ${new Date().toLocaleString('en-IN')}</p>
       <table><thead><tr>
         <th>TE Number</th><th>Txn Date</th><th>Month</th><th>Region</th><th>DDO Code</th><th>HO</th><th>Division</th><th>HOA</th><th>Description</th><th>Receipts</th><th>Payments</th><th>Remark</th>
       </tr></thead><tbody>${rowsHtml}</tbody></table>
@@ -3237,34 +3685,65 @@ export default function App() {
     w.document.close();
   };
   // CSV Export for e-Lekha Transactions Table
-  const handleExportElekhaCSV = () => {
+  const handleExportElekhaCSV = async () => {
     const csvRows = [];
-    const header = [
-      'TE Number', 'Txn Date', 'Month', 'Region', 'DDO Code', 'HO', 'Division', 'HOA', 'Description', 'Receipts', 'Payments', 'Remark'
-    ];
-    csvRows.push(header.map(h => `"${h.replace(/"/g, '""')}"`).join(','));
-
-    filteredElekhaData.forEach(row => {
-      const line = [
-        row['TE Number'], row['Txn Date'], row['Month'], row['Region'], row['DDO Code'], row['HO'], row['Division'], row['HOA'], row['Description'],
-        row['Receipt (Rs.)'], row['Payment (Rs.)'], row['Remark']
-      ];
-      csvRows.push(line.map(val => `"${String(val || '').replace(/"/g, '""')}"`).join(','));
-    });
+    const isConsol = elekhaViewMode === 'consolidated';
+    if (isConsol) {
+      const header = ['Month', 'Region', 'DDO Code', 'HO', 'Division', 'HOA', 'Description', 'Txns', 'Receipts', 'Payments', 'Net Diff'];
+      csvRows.push(header.map(h => `"${h.replace(/"/g, '""')}"`).join(','));
+      filteredElekhaData.forEach(row => {
+        const line = [row.Month, row.Region, row['DDO Code'], row.HO, row.Division, row.HOA, row.Description, row.txnCount, row.totalReceipt, row.totalPayment, row.netDiff];
+        csvRows.push(line.map(val => `"${String(val ?? '').replace(/"/g, '""')}"`).join(','));
+      });
+    } else {
+      const detailedRows = await fetchAllDetailedElekhaForExport(15000);
+      const header = ['TE Number', 'Txn Date', 'Month', 'Region', 'DDO Code', 'HO', 'Division', 'HOA', 'Description', 'Receipts', 'Payments', 'Remark'];
+      csvRows.push(header.map(h => `"${h.replace(/"/g, '""')}"`).join(','));
+      detailedRows.forEach(row => {
+        const line = [
+          row['TE Number'], row['Txn Date'], row['Month'], row['Region'], row['DDO Code'], row['HO'], row['Division'], row['HOA'], row['Description'],
+          row['Receipt (Rs.)'], row['Payment (Rs.)'], row['Remark']
+        ];
+        csvRows.push(line.map(val => `"${String(val || '').replace(/"/g, '""')}"`).join(','));
+      });
+    }
 
     const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.setAttribute('href', url);
-    link.setAttribute('download', `e-Lekha_Transactions_Export.csv`);
+    link.setAttribute('download', isConsol ? 'e-Lekha_Consolidated_Export.csv' : 'e-Lekha_Transactions_Export.csv');
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
   };
 
   // Excel Export for e-Lekha Transactions Table
-  const handleExportElekhaExcel = () => {
-    const exportData = filteredElekhaData.map(row => ({
+  const handleExportElekhaExcel = async () => {
+    const isConsol = elekhaViewMode === 'consolidated';
+    if (isConsol) {
+      const exportData = filteredElekhaData.map(row => ({
+        'Month': row.Month || '–',
+        'Region': row.Region || '–',
+        'DDO Code': row['DDO Code'] || '–',
+        'HO': row.HO || '–',
+        'Division': row.Division || '–',
+        'HOA': row.HOA || '–',
+        'Description': row.Description || '–',
+        'Txns': row.txnCount ?? 0,
+        'Receipt (Rs.)': row.totalReceipt ?? 0,
+        'Payment (Rs.)': row.totalPayment ?? 0,
+        'Net Diff (Rs.)': row.netDiff ?? 0
+      }));
+      const worksheet = XLSX.utils.json_to_sheet(exportData);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, 'e-Lekha Consolidated');
+      XLSX.writeFile(workbook, 'e-Lekha_Consolidated_Export.xlsx');
+      return;
+    }
+
+    const detailedRows = await fetchAllDetailedElekhaForExport(15000);
+    const exportData = detailedRows.map(row => ({
       'TE Number': row['TE Number'] || '–',
       'Txn Date': row['Txn Date'] || '–',
       'Month': row['Month'] || '–',
@@ -3998,10 +4477,43 @@ export default function App() {
 
       {/* 5. Main Card Content Area */}
       <main className="main-card">
+        {sqlMigrationWarning && (
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '12px',
+            padding: '12px 16px',
+            marginBottom: '1rem',
+            borderRadius: 'var(--radius-md)',
+            backgroundColor: 'rgba(217, 154, 61, 0.14)',
+            border: '1px solid rgba(217, 154, 61, 0.4)',
+            color: 'var(--color-warning)',
+            fontSize: '0.88rem'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <AlertTriangle size={18} />
+              <span>{sqlMigrationWarning}</span>
+            </div>
+            <button
+              type="button"
+              className="pg-btn"
+              onClick={() => setSqlMigrationWarning('')}
+              style={{ padding: '4px 10px', fontSize: '0.78rem' }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
-        {/* Tab 1: Budget Report View (As per budget report.csv) */}
+        {/* Tab 1: Budget Report View (Consolidated by Office by default, Detailed toggleable) */}
         {activeTab === 'budget' && (
           <>
+            {isBudgetLoading && (
+              <div style={{ padding: '1rem', marginBottom: '0.75rem', borderRadius: 'var(--radius-md)', backgroundColor: 'rgba(201, 162, 39, 0.08)', border: '1px solid rgba(201, 162, 39, 0.25)', color: 'var(--text-primary)', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <RefreshCw size={16} className="spin" /> Loading consolidated Budget Report data...
+              </div>
+            )}
             {/* Budget Summary Bar */}
             <div className="budget-summary-bar">
               <div className="budget-summary-card">
@@ -4333,35 +4845,47 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Region & Status filters (without title) */}
+              {/* View Mode Switcher: Consolidated (Grouped by Office) vs Detailed */}
               <div className="filter-bubble bubble-region">
-                <div className="bubble-body">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <span style={{ fontSize: '0.82rem', color: '#ffffff', fontWeight: 600 }}>Region:</span>
-                    <select
-                      value={budgetRegion}
-                      onChange={(e) => { setBudgetRegion(e.target.value); setBudgetPage(0); }}
-                      className="custom-select"
-                      style={{ padding: '4px 8px', fontSize: '0.8rem', height: '32px' }}
-                    >
-                      <option value="All">All Regions</option>
-                      {budgetRegionOptions.map(r => <option key={r} value={r}>{r}</option>)}
-                    </select>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <span style={{ fontSize: '0.82rem', color: '#ffffff', fontWeight: 600 }}>Status:</span>
-                    <select
-                      value={budgetFilterStatus}
-                      onChange={(e) => { setBudgetFilterStatus(e.target.value); setBudgetPage(0); }}
-                      className="custom-select"
-                      style={{ padding: '4px 8px', fontSize: '0.8rem', height: '32px' }}
-                    >
-                      <option value="All">All Statuses</option>
-                      <option value="Over">Over Budget (&gt; 100%)</option>
-                      <option value="Warning">Warning (85% - 100%)</option>
-                      <option value="Safe">Safe (&lt; 85%)</option>
-                    </select>
-                  </div>
+                <div className="bubble-body" style={{ gap: '6px' }}>
+                  <button
+                    type="button"
+                    className={`pg-btn ${budgetViewMode === 'consolidated' ? 'active' : ''}`}
+                    onClick={() => {
+                      setBudgetViewMode('consolidated');
+                      setBudgetPage(0);
+                    }}
+                    style={{
+                      height: '30px',
+                      padding: '0 12px',
+                      fontWeight: 'bold',
+                      fontSize: '0.78rem',
+                      borderRadius: '999px',
+                      border: 'none',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Consolidated
+                  </button>
+                  <button
+                    type="button"
+                    className={`pg-btn ${budgetViewMode === 'detailed' ? 'active' : ''}`}
+                    onClick={() => {
+                      setBudgetViewMode('detailed');
+                      setBudgetPage(0);
+                    }}
+                    style={{
+                      height: '30px',
+                      padding: '0 12px',
+                      fontWeight: 'bold',
+                      fontSize: '0.78rem',
+                      borderRadius: '999px',
+                      border: 'none',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Detailed
+                  </button>
                 </div>
               </div>
 
@@ -4388,7 +4912,7 @@ export default function App() {
                     type="button"
                     className="export-trigger"
                     onClick={() => setExportMenuOpen(o => !o)}
-                    disabled={filteredBudgetData.length === 0}
+                    disabled={activeBudgetRows.length === 0}
                     aria-haspopup="menu"
                     aria-expanded={exportMenuOpen}
                     style={{ height: '30px', padding: '0 12px', fontSize: '0.8rem', borderRadius: '999px', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
@@ -4626,6 +5150,244 @@ export default function App() {
 
             <TopScrollbar targetRef={budgetTableWrapperRef} />
             <div ref={budgetTableWrapperRef} className="table-wrapper top-scrollbar" style={{ maxHeight: '144vh', overflowY: 'auto', overflowX: 'auto', position: 'relative' }}>
+              {budgetViewMode === 'consolidated' ? (
+                <table className="premium-table">
+                  <thead>
+                    <tr>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="Office ID"
+                          columnName="Office ID"
+                          allValues={getFilteredDataForColumn('Office ID').map(d => d['Office ID'])}
+                          selectedFilters={budgetColumnFilters['Office ID']}
+                          onChange={(col, val) => setBudgetColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="Name of Unit (HO/Division)"
+                          columnName="Name of Unit (HO/Division)"
+                          allValues={getFilteredDataForColumn('Name of Unit (HO/Division)').map(d => d['Name of Unit (HO/Division)'])}
+                          selectedFilters={budgetColumnFilters['Name of Unit (HO/Division)']}
+                          onChange={(col, val) => setBudgetColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="Region"
+                          columnName="Region"
+                          allValues={getFilteredDataForColumn('Region').map(d => d.Region)}
+                          selectedFilters={budgetColumnFilters.Region}
+                          onChange={(col, val) => setBudgetColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th className="text-right">APT Alloted</th>
+                      <th className="text-right">APT Consumed</th>
+                      <th className="text-right">e-Lekha Consumed</th>
+                      <th className="text-right">Diff. (APT - e-Lekha)</th>
+                      <th className="text-right">Balance</th>
+                      <th className="text-right">APT Consumed %</th>
+                      <th className="text-right">e-Lekha Consumed %</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {consolidatedBudgetData.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="text-center" style={{ padding: '3rem', color: 'var(--text-secondary)' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                            <AlertCircle size={24} style={{ color: 'var(--color-warning)' }} />
+                            <span style={{ fontWeight: 600 }}>{isBudgetLoading ? 'Loading consolidated budget records...' : 'No budget records matching the active filters.'}</span>
+                          </div>
+                        </td>
+                      </tr>
+                    ) : (
+                      paginatedBudgetData.map((officeRow) => {
+                        const pct = officeRow['APT Consumed %'] || 0;
+                        let statusColor = 'inherit';
+                        if (pct > 100) statusColor = 'var(--color-error)';
+                        else if (pct >= 85) statusColor = 'var(--color-warning)';
+
+                        const isOfficeExpanded = !!expandedBudgetOffices[officeRow.officeKey];
+
+                        return (
+                          <React.Fragment key={officeRow.officeKey}>
+                            <tr
+                              onClick={() => setExpandedBudgetOffices(prev => ({ ...prev, [officeRow.officeKey]: !isOfficeExpanded }))}
+                              style={{ cursor: 'pointer' }}
+                              title="Click to expand HOAs for this office"
+                            >
+                              <td>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setExpandedBudgetOffices(prev => ({ ...prev, [officeRow.officeKey]: !isOfficeExpanded }));
+                                  }}
+                                  className="expand-btn"
+                                  title="Expand office HOAs"
+                                >
+                                  {isOfficeExpanded ? '−' : '+'}
+                                </button>
+                                <code>{officeRow['Office ID'] || '–'}</code>
+                              </td>
+                              <td>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <strong>{officeRow['Name of Unit (HO/Division)'] || '–'}</strong>
+                                  <span style={{ fontSize: '0.72rem', padding: '1px 7px', borderRadius: '999px', backgroundColor: 'rgba(201, 162, 39, 0.14)', color: 'var(--color-primary)', fontWeight: 600 }}>
+                                    {officeRow.hoaCount} {officeRow.hoaCount === 1 ? 'HOA' : 'HOAs'}
+                                  </span>
+                                </div>
+                              </td>
+                              <td>{officeRow['Region'] || '–'}</td>
+                              <td className="text-right">{formatTableValue(officeRow['APT Alloted'])}</td>
+                              <td className="text-right" style={{ fontWeight: 500 }}>{formatTableValue(officeRow['APT Consumed'])}</td>
+                              <td className="text-right" style={{ fontWeight: 500, color: 'var(--color-primary)' }}>{formatTableValue(officeRow['e-lekha Consumed'])}</td>
+                              <td className="text-right" style={{ color: officeRow['Diff. (APT - e-Lekha)'] < 0 ? 'var(--color-error)' : 'inherit' }}>
+                                {formatTableValue(officeRow['Diff. (APT - e-Lekha)'])}
+                              </td>
+                              <td className="text-right" style={{ fontWeight: 500, color: officeRow['Balance'] < 0 ? 'var(--color-error)' : 'inherit' }}>
+                                {formatTableValue(officeRow['Balance'])}
+                              </td>
+                              <td className="text-right" style={{ fontWeight: 600, color: statusColor }}>
+                                {officeRow['APT Consumed %'].toFixed(2)}%
+                              </td>
+                              <td className="text-right" style={{ fontWeight: 600 }}>
+                                {officeRow['e-Lekha Consumed %'].toFixed(2)}%
+                              </td>
+                            </tr>
+                            {isOfficeExpanded && (
+                              <tr className="expanded-row">
+                                <td colSpan={10}>
+                                  <div className="expanded-content">
+                                    <h4>{officeRow['Name of Unit (HO/Division)']} — HOA Breakdown ({officeRow.items.length} heads)</h4>
+                                    <table className="expanded-table">
+                                      <thead>
+                                        <tr>
+                                          <th>HOA</th>
+                                          <th>Description</th>
+                                          <th className="text-right">APT Alloted</th>
+                                          <th className="text-right">APT Consumed</th>
+                                          <th className="text-right">e-Lekha Consumed</th>
+                                          <th className="text-right">Diff.</th>
+                                          <th className="text-right">Balance</th>
+                                          <th className="text-right">APT %</th>
+                                          <th className="text-right">e-Lekha %</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {officeRow.items.map((hoaRow) => {
+                                          const hoaKey = `${hoaRow['Office ID']}_${hoaRow['HOA']}`;
+                                          const isHoaExpanded = !!expandedBudgetRows[hoaKey];
+                                          const txnCount = hoaRow.elekhaTxnCount || 0;
+                                          const txnCacheKey = `budget_${String(hoaRow['Name of Unit (HO/Division)'] || '').trim().toLowerCase()}_${String(hoaRow['HOA'] || '').trim().toLowerCase()}`;
+                                          const txnEntry = elekhaTxnCache[txnCacheKey];
+                                          const hoaPct = hoaRow['APT Consumed %'] || 0;
+                                          const hoaStatusColor = hoaPct > 100 ? 'var(--color-error)' : hoaPct >= 85 ? 'var(--color-warning)' : 'inherit';
+
+                                          return (
+                                            <React.Fragment key={hoaKey}>
+                                              <tr>
+                                                <td style={{ whiteSpace: 'nowrap' }}>
+                                                  {txnCount > 0 ? (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => {
+                                                        const nextState = !isHoaExpanded;
+                                                        setExpandedBudgetRows(prev => ({ ...prev, [hoaKey]: nextState }));
+                                                        if (nextState) {
+                                                          fetchBudgetRowTxns(hoaRow['Name of Unit (HO/Division)'], hoaRow['HOA']);
+                                                        }
+                                                      }}
+                                                      className="expand-btn"
+                                                      title={`Load ${txnCount} e-Lekha transactions`}
+                                                    >
+                                                      {isHoaExpanded ? '−' : '+'}
+                                                    </button>
+                                                  ) : (
+                                                    <span style={{ display: 'inline-block', width: '30px' }}></span>
+                                                  )}
+                                                  <code>{hoaRow['HOA'] || '–'}</code>
+                                                </td>
+                                                <td style={{ maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' }} title={hoaRow.Description}>
+                                                  {hoaRow.Description || '–'}
+                                                </td>
+                                                <td className="text-right">{formatTableValue(hoaRow['APT Alloted'])}</td>
+                                                <td className="text-right">{formatTableValue(hoaRow['APT Consumed'])}</td>
+                                                <td className="text-right" style={{ color: 'var(--color-primary)', fontWeight: 500 }}>{formatTableValue(hoaRow['e-lekha Consumed'])}</td>
+                                                <td className="text-right" style={{ color: hoaRow['Diff. (APT - e-Lekha)'] < 0 ? 'var(--color-error)' : 'inherit' }}>
+                                                  {formatTableValue(hoaRow['Diff. (APT - e-Lekha)'])}
+                                                </td>
+                                                <td className="text-right" style={{ color: hoaRow['Balance'] < 0 ? 'var(--color-error)' : 'inherit' }}>
+                                                  {formatTableValue(hoaRow['Balance'])}
+                                                </td>
+                                                <td className="text-right" style={{ fontWeight: 600, color: hoaStatusColor }}>
+                                                  {typeof hoaRow['APT Consumed %'] === 'number' ? (hoaRow['APT Consumed %'].toFixed(2) + '%') : hoaRow['APT Consumed %']}
+                                                </td>
+                                                <td className="text-right" style={{ fontWeight: 600 }}>
+                                                  {typeof hoaRow['e-Lekha Consumed %'] === 'number' ? (hoaRow['e-Lekha Consumed %'].toFixed(2) + '%') : hoaRow['e-Lekha Consumed %']}
+                                                </td>
+                                              </tr>
+                                              {isHoaExpanded && (
+                                                <tr className="expanded-row">
+                                                  <td colSpan={9}>
+                                                    <div className="expanded-content" style={{ marginLeft: '1rem' }}>
+                                                      <h4>e-Lekha Transactions ({txnCount} total{txnEntry?.loaded && txnEntry.rows.length < txnCount ? `, showing first ${txnEntry.rows.length}` : ''})</h4>
+                                                      {txnEntry?.loading ? (
+                                                        <div style={{ padding: '0.75rem', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Loading transactions from server...</div>
+                                                      ) : txnEntry?.error ? (
+                                                        <div style={{ padding: '0.75rem', fontSize: '0.85rem', color: 'var(--color-error)' }}>{txnEntry.error}</div>
+                                                      ) : (
+                                                        <table className="expanded-table">
+                                                          <thead>
+                                                            <tr>
+                                                              <th>TE No.</th>
+                                                              <th>Txn Date</th>
+                                                              <th>Month</th>
+                                                              <th>Description</th>
+                                                              <th className="text-right">Receipt (Rs.)</th>
+                                                              <th className="text-right">Payment (Rs.)</th>
+                                                              <th>Remark</th>
+                                                            </tr>
+                                                          </thead>
+                                                          <tbody>
+                                                            {(txnEntry?.rows || []).map((txn, tIdx) => (
+                                                              <tr key={tIdx}>
+                                                                <td>{txn['TE Number'] || '–'}</td>
+                                                                <td>{txn['Txn Date'] || '–'}</td>
+                                                                <td>{txn['Month'] || '–'}</td>
+                                                                <td>{txn['Description'] || '–'}</td>
+                                                                <td className="text-right" style={{ color: parseNumber(txn['Receipt (Rs.)']) > 0 ? 'var(--color-success)' : 'inherit', fontWeight: 600 }}>
+                                                                  {txn['Receipt (Rs.)'] || '–'}
+                                                                </td>
+                                                                <td className="text-right" style={{ color: parseNumber(txn['Payment (Rs.)']) > 0 ? 'var(--color-warning)' : 'inherit', fontWeight: 600 }}>
+                                                                  {txn['Payment (Rs.)'] || '–'}
+                                                                </td>
+                                                                <td>{txn['Remark'] || '–'}</td>
+                                                              </tr>
+                                                            ))}
+                                                          </tbody>
+                                                        </table>
+                                                      )}
+                                                    </div>
+                                                  </td>
+                                                </tr>
+                                              )}
+                                            </React.Fragment>
+                                          );
+                                        })}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              ) : (
               <table className="premium-table">
                 <thead>
                   <tr>
@@ -4745,12 +5507,12 @@ export default function App() {
                       <td colSpan={12} className="text-center" style={{ padding: '3rem', color: 'var(--text-secondary)' }}>
                         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
                           <AlertCircle size={24} style={{ color: 'var(--color-warning)' }} />
-                          <span style={{ fontWeight: 600 }}>No budget records matching the active filters.</span>
+                          <span style={{ fontWeight: 600 }}>{isBudgetLoading ? 'Loading budget records...' : 'No budget records matching the active filters.'}</span>
                         </div>
                       </td>
                     </tr>
                   ) : (
-                    paginatedBudgetData.map((row, idx) => {
+                    paginatedBudgetData.map((row) => {
                       const pct = row['APT Consumed %'] || 0;
                       let statusColor = 'inherit';
                       if (pct > 100) {
@@ -4761,17 +5523,26 @@ export default function App() {
 
                       const rowKey = `${row['Office ID']}_${row['HOA']}`;
                       const isExpanded = !!expandedBudgetRows[rowKey];
-                      const eLekhaTxns = elekhaLookupMap[`${String(row['Name of Unit (HO/Division)']).trim().toLowerCase()}_${String(row['HOA']).trim()}`]?.txns || [];
+                      const txnCount = row.elekhaTxnCount || 0;
+                      const txnCacheKey = `budget_${String(row['Name of Unit (HO/Division)'] || '').trim().toLowerCase()}_${String(row['HOA'] || '').trim().toLowerCase()}`;
+                      const txnEntry = elekhaTxnCache[txnCacheKey];
 
                       return (
                         <React.Fragment key={rowKey}>
                           <tr>
                             <td>
-                              {eLekhaTxns.length > 0 ? (
+                              {txnCount > 0 ? (
                                 <button
-                                  onClick={() => setExpandedBudgetRows(prev => ({ ...prev, [rowKey]: !isExpanded }))}
+                                  type="button"
+                                  onClick={() => {
+                                    const nextState = !isExpanded;
+                                    setExpandedBudgetRows(prev => ({ ...prev, [rowKey]: nextState }));
+                                    if (nextState) {
+                                      fetchBudgetRowTxns(row['Name of Unit (HO/Division)'], row['HOA']);
+                                    }
+                                  }}
                                   className="expand-btn"
-                                  title="Toggle transactions view"
+                                  title={`Load ${txnCount} e-Lekha transactions`}
                                 >
                                   {isExpanded ? '−' : '+'}
                                 </button>
@@ -4806,10 +5577,16 @@ export default function App() {
                             <tr className="expanded-row">
                               <td colSpan={12}>
                                 <div className="expanded-content">
-                                  <h4>e-Lekha Transactions Breakdown ({eLekhaTxns.length} records)</h4>
+                                  <h4>e-Lekha Transactions Breakdown ({txnCount} total{txnEntry?.loaded && txnEntry.rows.length < txnCount ? `, showing first ${txnEntry.rows.length}` : ''})</h4>
+                                  {txnEntry?.loading ? (
+                                    <div style={{ padding: '0.75rem', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Loading transactions from server...</div>
+                                  ) : txnEntry?.error ? (
+                                    <div style={{ padding: '0.75rem', fontSize: '0.85rem', color: 'var(--color-error)' }}>{txnEntry.error}</div>
+                                  ) : (
                                   <table className="expanded-table">
                                     <thead>
                                       <tr>
+                                        <th>TE No.</th>
                                         <th>Txn Date</th>
                                         <th>Month</th>
                                         <th>Description</th>
@@ -4819,8 +5596,9 @@ export default function App() {
                                       </tr>
                                     </thead>
                                     <tbody>
-                                      {eLekhaTxns.map((txn, tIdx) => (
+                                      {(txnEntry?.rows || []).map((txn, tIdx) => (
                                         <tr key={tIdx}>
+                                          <td>{txn['TE Number'] || '–'}</td>
                                           <td>{txn['Txn Date'] || '–'}</td>
                                           <td>{txn['Month'] || '–'}</td>
                                           <td>{txn['Description'] || '–'}</td>
@@ -4835,6 +5613,7 @@ export default function App() {
                                       ))}
                                     </tbody>
                                   </table>
+                                  )}
                                 </div>
                               </td>
                             </tr>
@@ -4845,16 +5624,17 @@ export default function App() {
                   )}
                 </tbody>
               </table>
+              )}
             </div>
 
             {/* Pagination and Exports */}
-            {filteredBudgetData.length > 0 && (
+            {activeBudgetRows.length > 0 && (
               <div className="pagination-controls" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div></div>
 
                 <div style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
                   <div className="pagination-info">
-                    Showing <strong>{budgetPage * budgetRowsPerPage + 1}</strong> to <strong>{Math.min((budgetPage + 1) * budgetRowsPerPage, filteredBudgetData.length)}</strong> of <strong>{filteredBudgetData.length}</strong> records
+                    Showing <strong>{budgetPage * budgetRowsPerPage + 1}</strong> to <strong>{Math.min((budgetPage + 1) * budgetRowsPerPage, activeBudgetRows.length)}</strong> of <strong>{activeBudgetRows.length}</strong> {budgetViewMode === 'consolidated' ? 'offices' : 'records'}
                   </div>
                   <select
                     className="custom-select"
@@ -4890,7 +5670,7 @@ export default function App() {
                           setBudgetPageInput(val);
                           if (val) {
                             const pNum = parseInt(val, 10) - 1;
-                            const maxPage = Math.ceil(filteredBudgetData.length / budgetRowsPerPage) - 1;
+                            const maxPage = Math.ceil(activeBudgetRows.length / budgetRowsPerPage) - 1;
                             if (pNum >= 0 && pNum <= maxPage) {
                               setBudgetPage(pNum);
                             }
@@ -4908,12 +5688,12 @@ export default function App() {
                           fontSize: '0.85rem'
                         }}
                       />
-                      <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>/ {Math.ceil(filteredBudgetData.length / budgetRowsPerPage)}</span>
+                      <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>/ {Math.ceil(activeBudgetRows.length / budgetRowsPerPage)}</span>
                     </div>
 
                     <button
                       className="pg-btn"
-                      disabled={(budgetPage + 1) * budgetRowsPerPage >= filteredBudgetData.length}
+                      disabled={(budgetPage + 1) * budgetRowsPerPage >= activeBudgetRows.length}
                       onClick={() => setBudgetPage(prev => prev + 1)}
                     >
                       Next <ChevronRight size={16} />
@@ -4925,16 +5705,27 @@ export default function App() {
           </>
         )}
 
-        {/* Tab 2: e-Lekha transactions list view */}
+        {/* Tab 2: e-Lekha transactions list view (Consolidated Month+HO+Division+HOA by default, Detailed server-paginated) */}
         {activeTab === 'elekha' && (
           <>
+            {(isElekhaLoading || elekhaDetailedLoading) && (
+              <div style={{ padding: '0.85rem 1rem', marginBottom: '0.75rem', borderRadius: 'var(--radius-md)', backgroundColor: 'rgba(201, 162, 39, 0.08)', border: '1px solid rgba(201, 162, 39, 0.25)', color: 'var(--text-primary)', fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <RefreshCw size={15} className="spin" /> {elekhaViewMode === 'consolidated' ? 'Loading consolidated e-Lekha summary...' : 'Fetching paginated transactions from server...'}
+              </div>
+            )}
+
             <div className="card-title-row elekha-title-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
               <div>
-                <h2>e-Lekha Transactions Table</h2>
+                <h2>e-Lekha {elekhaViewMode === 'consolidated' ? 'Consolidated Summary' : 'Transactions Table'}</h2>
                 <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-                  Loaded <strong>{filteredElekhaData.length}</strong> matching transactions
+                  {elekhaViewMode === 'consolidated' ? (
+                    <>Loaded <strong>{filteredElekhaData.length}</strong> consolidated groups (Month + HO + Division + HOA)</>
+                  ) : (
+                    <>Found <strong>{elekhaDetailedTotal.toLocaleString()}</strong> matching transactions (server-side paginated)</>
+                  )}
                 </div>
               </div>
+
               <div className="elekha-inline-stats">
                 <div className="inline-stat">
                   <span className="inline-stat-label">No. of HOA</span>
@@ -4951,196 +5742,411 @@ export default function App() {
                   <span className="inline-stat-value">{elekhaKpis.numDivs}</span>
                 </div>
               </div>
-              <div className="export-dropdown" onClick={(e) => e.stopPropagation()}>
-                <button
-                  type="button"
-                  className="export-trigger"
-                  onClick={() => setElekhaExportMenuOpen(o => !o)}
-                  disabled={filteredElekhaData.length === 0}
-                  style={{ height: '36px', padding: '0 14px', fontSize: '0.85rem' }}
-                >
-                  <Download size={14} /> Export
-                  <ChevronDown size={14} className={`chev ${elekhaExportMenuOpen ? 'open' : ''}`} />
-                </button>
-                {elekhaExportMenuOpen && (
-                  <div className="export-menu" role="menu">
-                    <button type="button" role="menuitem" className="export-item pdf" onClick={() => { handleExportElekhaPDF(); setElekhaExportMenuOpen(false); }}>
-                      <FileDown size={16} /> Export to PDF
-                    </button>
-                    <button type="button" role="menuitem" className="export-item excel" onClick={() => { handleExportElekhaExcel(); setElekhaExportMenuOpen(false); }}>
-                      <FileSpreadsheet size={16} /> Export to Excel
-                    </button>
-                    <button type="button" role="menuitem" className="export-item csv" onClick={() => { handleExportElekhaCSV(); setElekhaExportMenuOpen(false); }}>
-                      <FileText size={16} /> Export to CSV
-                    </button>
-                  </div>
-                )}
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+                <div style={{ display: 'inline-flex', gap: '4px', padding: '3px', borderRadius: '999px', backgroundColor: 'var(--bg-input)', border: '1px solid var(--border-color)' }}>
+                  <button
+                    type="button"
+                    className={`pg-btn ${elekhaViewMode === 'consolidated' ? 'active' : ''}`}
+                    onClick={() => {
+                      setElekhaViewMode('consolidated');
+                      setElekhaPage(0);
+                    }}
+                    style={{ height: '30px', padding: '0 12px', fontSize: '0.78rem', borderRadius: '999px', border: 'none' }}
+                  >
+                    Consolidated
+                  </button>
+                  <button
+                    type="button"
+                    className={`pg-btn ${elekhaViewMode === 'detailed' ? 'active' : ''}`}
+                    onClick={() => {
+                      setElekhaViewMode('detailed');
+                      setElekhaPage(0);
+                    }}
+                    style={{ height: '30px', padding: '0 12px', fontSize: '0.78rem', borderRadius: '999px', border: 'none' }}
+                  >
+                    Detailed
+                  </button>
+                </div>
+
+                <div className="export-dropdown" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="export-trigger"
+                    onClick={() => setElekhaExportMenuOpen(o => !o)}
+                    disabled={elekhaViewMode === 'consolidated' ? filteredElekhaData.length === 0 : elekhaDetailedTotal === 0}
+                    style={{ height: '36px', padding: '0 14px', fontSize: '0.85rem' }}
+                  >
+                    <Download size={14} /> Export
+                    <ChevronDown size={14} className={`chev ${elekhaExportMenuOpen ? 'open' : ''}`} />
+                  </button>
+                  {elekhaExportMenuOpen && (
+                    <div className="export-menu" role="menu">
+                      <button type="button" role="menuitem" className="export-item pdf" onClick={() => { handleExportElekhaPDF(); setElekhaExportMenuOpen(false); }}>
+                        <FileDown size={16} /> Export to PDF
+                      </button>
+                      <button type="button" role="menuitem" className="export-item excel" onClick={() => { handleExportElekhaExcel(); setElekhaExportMenuOpen(false); }}>
+                        <FileSpreadsheet size={16} /> Export to Excel
+                      </button>
+                      <button type="button" role="menuitem" className="export-item csv" onClick={() => { handleExportElekhaCSV(); setElekhaExportMenuOpen(false); }}>
+                        <FileText size={16} /> Export to CSV
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
+            {/* Server-side filter bar when in Detailed mode */}
+            {elekhaViewMode === 'detailed' && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.65rem', alignItems: 'center', marginBottom: '0.9rem', padding: '0.75rem 1rem', borderRadius: 'var(--radius-md)', backgroundColor: 'rgba(0,0,0,0.16)', border: '1px solid var(--border-color)' }}>
+                <select
+                  className="custom-select"
+                  value={elekhaDetailMonth}
+                  onChange={(e) => { setElekhaDetailMonth(e.target.value); setElekhaPage(0); }}
+                  style={{ height: '34px', fontSize: '0.82rem' }}
+                >
+                  <option value="All">All Months</option>
+                  {elekhaDetailFilterOptions.months.map(m => <option key={m} value={m}>{m}</option>)}
+                </select>
+                <select
+                  className="custom-select"
+                  value={filterRegion}
+                  onChange={(e) => { setFilterRegion(e.target.value); setElekhaPage(0); }}
+                  style={{ height: '34px', fontSize: '0.82rem' }}
+                >
+                  <option value="All">All Regions</option>
+                  {elekhaDetailFilterOptions.regions.map(r => <option key={r} value={r}>{r}</option>)}
+                </select>
+                <select
+                  className="custom-select"
+                  value={elekhaDetailHo}
+                  onChange={(e) => { setElekhaDetailHo(e.target.value); setElekhaPage(0); }}
+                  style={{ height: '34px', fontSize: '0.82rem', maxWidth: '200px' }}
+                >
+                  <option value="All">All HOs</option>
+                  {elekhaDetailFilterOptions.hos.map(h => <option key={h} value={h}>{h}</option>)}
+                </select>
+                <select
+                  className="custom-select"
+                  value={elekhaDetailDivision}
+                  onChange={(e) => { setElekhaDetailDivision(e.target.value); setElekhaPage(0); }}
+                  style={{ height: '34px', fontSize: '0.82rem', maxWidth: '200px' }}
+                >
+                  <option value="All">All Divisions</option>
+                  {elekhaDetailFilterOptions.divisions.map(d => <option key={d} value={d}>{d}</option>)}
+                </select>
+                <input
+                  type="text"
+                  placeholder="DDO Code..."
+                  className="custom-input"
+                  value={filterDdoCode}
+                  onChange={(e) => { setFilterDdoCode(e.target.value); setElekhaPage(0); }}
+                  style={{ width: '120px', height: '34px', fontSize: '0.82rem', padding: '4px 10px' }}
+                />
+                <input
+                  type="text"
+                  placeholder="HOA Code..."
+                  className="custom-input"
+                  value={filterHoa}
+                  onChange={(e) => { setFilterHoa(e.target.value); setElekhaPage(0); }}
+                  style={{ width: '150px', height: '34px', fontSize: '0.82rem', padding: '4px 10px' }}
+                />
+                {(elekhaDetailMonth !== 'All' || filterRegion !== 'All' || elekhaDetailHo !== 'All' || elekhaDetailDivision !== 'All' || filterDdoCode || filterHoa || elekhaSearch) && (
+                  <button
+                    type="button"
+                    className="pg-btn"
+                    onClick={() => {
+                      setElekhaDetailMonth('All');
+                      setFilterRegion('All');
+                      setElekhaDetailHo('All');
+                      setElekhaDetailDivision('All');
+                      setFilterDdoCode('');
+                      setFilterHoa('');
+                      setElekhaSearch('');
+                      setElekhaPage(0);
+                    }}
+                    style={{ height: '34px', fontSize: '0.8rem' }}
+                  >
+                    Clear Filters
+                  </button>
+                )}
+              </div>
+            )}
+
             <TopScrollbar targetRef={elekhaTableWrapperRef} />
             <div ref={elekhaTableWrapperRef} className="table-wrapper top-scrollbar" style={{ maxHeight: '144vh', overflowY: 'auto', overflowX: 'auto', position: 'relative' }}>
-              <table className="premium-table">
-                <thead>
-                  <tr>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="TE Number"
-                        columnName="TE Number"
-                        allValues={getFilteredElekhaDataForColumn('TE Number').map(d => String(d['TE Number'] || ''))}
-                        selectedFilters={elekhaColumnFilters['TE Number']}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="Txn Date"
-                        columnName="Txn Date"
-                        allValues={getFilteredElekhaDataForColumn('Txn Date').map(d => d['Txn Date'])}
-                        selectedFilters={elekhaColumnFilters['Txn Date']}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="Month"
-                        columnName="Month"
-                        allValues={getFilteredElekhaDataForColumn('Month').map(d => d.Month)}
-                        selectedFilters={elekhaColumnFilters.Month}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="Region"
-                        columnName="Region"
-                        allValues={getFilteredElekhaDataForColumn('Region').map(d => d.Region)}
-                        selectedFilters={elekhaColumnFilters.Region}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="DDO"
-                        columnName="DDO Code"
-                        allValues={getFilteredElekhaDataForColumn('DDO Code').map(d => d['DDO Code'])}
-                        selectedFilters={elekhaColumnFilters['DDO Code']}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="HO"
-                        columnName="HO"
-                        allValues={getFilteredElekhaDataForColumn('HO').map(d => d.HO)}
-                        selectedFilters={elekhaColumnFilters.HO}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="Division"
-                        columnName="Division"
-                        allValues={getFilteredElekhaDataForColumn('Division').map(d => d.Division)}
-                        selectedFilters={elekhaColumnFilters.Division}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="HOA"
-                        columnName="HOA"
-                        allValues={getFilteredElekhaDataForColumn('HOA').map(d => d.HOA)}
-                        selectedFilters={elekhaColumnFilters.HOA}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="Description"
-                        columnName="Description"
-                        allValues={getFilteredElekhaDataForColumn('Description').map(d => d.Description)}
-                        selectedFilters={elekhaColumnFilters.Description}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th className="text-right">
-                      <ColumnHeaderFilter
-                        title="Receipts"
-                        columnName="Receipt (Rs.)"
-                        allValues={getFilteredElekhaDataForColumn('Receipt (Rs.)').map(d => String(d['Receipt (Rs.)'] || '0').trim())}
-                        selectedFilters={elekhaColumnFilters['Receipt (Rs.)']}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th className="text-right">
-                      <ColumnHeaderFilter
-                        title="Payments"
-                        columnName="Payment (Rs.)"
-                        allValues={getFilteredElekhaDataForColumn('Payment (Rs.)').map(d => String(d['Payment (Rs.)'] || '0').trim())}
-                        selectedFilters={elekhaColumnFilters['Payment (Rs.)']}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                    <th>
-                      <ColumnHeaderFilter
-                        title="Remark"
-                        columnName="Remark"
-                        allValues={getFilteredElekhaDataForColumn('Remark').map(d => String(d['Remark'] || '').trim())}
-                        selectedFilters={elekhaColumnFilters['Remark']}
-                        onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
-                      />
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredElekhaData.length === 0 ? (
+              {elekhaViewMode === 'consolidated' ? (
+                <table className="premium-table">
+                  <thead>
                     <tr>
-                      <td colSpan={12} className="text-center" style={{ padding: '3rem', color: 'var(--text-secondary)' }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
-                          <AlertCircle size={24} style={{ color: 'var(--color-warning)' }} />
-                          <span style={{ fontWeight: 600 }}>No transactions found matching active filters.</span>
-                        </div>
-                      </td>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="Month"
+                          columnName="Month"
+                          allValues={getFilteredElekhaDataForColumn('Month').map(d => d.Month)}
+                          selectedFilters={elekhaColumnFilters.Month}
+                          onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="Region"
+                          columnName="Region"
+                          allValues={getFilteredElekhaDataForColumn('Region').map(d => d.Region)}
+                          selectedFilters={elekhaColumnFilters.Region}
+                          onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="DDO"
+                          columnName="DDO Code"
+                          allValues={getFilteredElekhaDataForColumn('DDO Code').map(d => d['DDO Code'])}
+                          selectedFilters={elekhaColumnFilters['DDO Code']}
+                          onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="HO"
+                          columnName="HO"
+                          allValues={getFilteredElekhaDataForColumn('HO').map(d => d.HO)}
+                          selectedFilters={elekhaColumnFilters.HO}
+                          onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="Division"
+                          columnName="Division"
+                          allValues={getFilteredElekhaDataForColumn('Division').map(d => d.Division)}
+                          selectedFilters={elekhaColumnFilters.Division}
+                          onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="HOA"
+                          columnName="HOA"
+                          allValues={getFilteredElekhaDataForColumn('HOA').map(d => d.HOA)}
+                          selectedFilters={elekhaColumnFilters.HOA}
+                          onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th>
+                        <ColumnHeaderFilter
+                          title="Description"
+                          columnName="Description"
+                          allValues={getFilteredElekhaDataForColumn('Description').map(d => d.Description)}
+                          selectedFilters={elekhaColumnFilters.Description}
+                          onChange={(col, val) => setElekhaColumnFilters(prev => ({ ...prev, [col]: val }))}
+                        />
+                      </th>
+                      <th className="text-right">Txns</th>
+                      <th className="text-right">Receipts (Rs.)</th>
+                      <th className="text-right">Payments (Rs.)</th>
+                      <th className="text-right">Net Diff (Rs.)</th>
                     </tr>
-                  ) : (
-                    paginatedElekhaData.map((row, idx) => (
-                      <tr key={idx}>
-                        <td>{row['TE Number'] || '–'}</td>
-                        <td>{row['Txn Date'] || '–'}</td>
-                        <td>{row['Month'] || '–'}</td>
-                        <td>{row['Region'] || '–'}</td>
-                        <td>{row['DDO Code'] || '–'}</td>
-                        <td>{row['HO'] || '–'}</td>
-                        <td>{row['Division'] || '–'}</td>
-                        <td>{row['HOA'] || '–'}</td>
-                        <td style={{ maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis' }} title={row.Description}>
-                          {row.Description || '–'}
-                        </td>
-                        <td className="text-right" style={{ color: parseNumber(row['Receipt (Rs.)']) > 0 ? 'var(--color-success)' : 'inherit' }}>
-                          {row['Receipt (Rs.)'] || '–'}
-                        </td>
-                        <td className="text-right" style={{ color: parseNumber(row['Payment (Rs.)']) > 0 ? 'var(--color-warning)' : 'inherit' }}>
-                          {row['Payment (Rs.)'] || '–'}
-                        </td>
-                        <td style={{ maxWidth: '150px', overflow: 'hidden', textOverflow: 'ellipsis' }} title={row.Remark}>
-                          {row.Remark || '–'}
+                  </thead>
+                  <tbody>
+                    {filteredElekhaData.length === 0 ? (
+                      <tr>
+                        <td colSpan={11} className="text-center" style={{ padding: '3rem', color: 'var(--text-secondary)' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                            <AlertCircle size={24} style={{ color: 'var(--color-warning)' }} />
+                            <span style={{ fontWeight: 600 }}>{isElekhaLoading ? 'Loading consolidated e-Lekha summary...' : 'No consolidated records matching active filters.'}</span>
+                          </div>
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    ) : (
+                      paginatedElekhaData.map((row) => {
+                        const groupKey = `${row.Month}_${row.HO}_${row.Division}_${row.HOA}`;
+                        const isGroupExpanded = !!expandedElekhaGroups[groupKey];
+                        const cacheKey = `group_${row.Month}_${row.HO}_${row.Division}_${row.HOA}`;
+                        const txnEntry = elekhaTxnCache[cacheKey];
+
+                        return (
+                          <React.Fragment key={groupKey}>
+                            <tr>
+                              <td style={{ whiteSpace: 'nowrap' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextState = !isGroupExpanded;
+                                    setExpandedElekhaGroups(prev => ({ ...prev, [groupKey]: nextState }));
+                                    if (nextState) {
+                                      fetchElekhaGroupTxns(row.Month, row.HO, row.Division, row.HOA);
+                                    }
+                                  }}
+                                  className="expand-btn"
+                                  title={`Load ${row.txnCount} underlying transactions`}
+                                >
+                                  {isGroupExpanded ? '−' : '+'}
+                                </button>
+                                {row.Month || '–'}
+                              </td>
+                              <td>{row.Region || '–'}</td>
+                              <td>{row['DDO Code'] || '–'}</td>
+                              <td><strong>{row.HO || '–'}</strong></td>
+                              <td>{row.Division || '–'}</td>
+                              <td><code>{row.HOA || '–'}</code></td>
+                              <td style={{ maxWidth: '220px', overflow: 'hidden', textOverflow: 'ellipsis' }} title={row.Description}>
+                                {row.Description || '–'}
+                              </td>
+                              <td className="text-right" style={{ fontWeight: 600 }}>{row.txnCount}</td>
+                              <td className="text-right" style={{ color: row.totalReceipt > 0 ? 'var(--color-success)' : 'inherit', fontWeight: 500 }}>
+                                {formatTableValue(row.totalReceipt)}
+                              </td>
+                              <td className="text-right" style={{ color: row.totalPayment > 0 ? 'var(--color-warning)' : 'inherit', fontWeight: 500 }}>
+                                {formatTableValue(row.totalPayment)}
+                              </td>
+                              <td className="text-right" style={{ color: row.netDiff < 0 ? 'var(--color-error)' : 'var(--color-success)', fontWeight: 600 }}>
+                                {formatTableValue(row.netDiff)}
+                              </td>
+                            </tr>
+                            {isGroupExpanded && (
+                              <tr className="expanded-row">
+                                <td colSpan={11}>
+                                  <div className="expanded-content">
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '8px' }}>
+                                      <h4 style={{ margin: 0 }}>
+                                        Transactions for {row.Month} • {row.HO} • {row.HOA} ({row.txnCount} total{txnEntry?.loaded && txnEntry.rows.length < row.txnCount ? `, showing first ${txnEntry.rows.length}` : ''})
+                                      </h4>
+                                      <button
+                                        type="button"
+                                        className="pg-btn"
+                                        onClick={() => {
+                                          setElekhaDetailMonth(row.Month || 'All');
+                                          setElekhaDetailHo(row.HO || 'All');
+                                          setElekhaDetailDivision(row.Division || 'All');
+                                          setFilterHoa(row.HOA || '');
+                                          setFilterRegion('All');
+                                          setFilterDdoCode('');
+                                          setElekhaSearch('');
+                                          setElekhaPage(0);
+                                          setElekhaViewMode('detailed');
+                                        }}
+                                        style={{ padding: '4px 10px', fontSize: '0.78rem' }}
+                                      >
+                                        Open in Detailed View
+                                      </button>
+                                    </div>
+                                    {txnEntry?.loading ? (
+                                      <div style={{ padding: '0.75rem', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Loading transactions from server...</div>
+                                    ) : txnEntry?.error ? (
+                                      <div style={{ padding: '0.75rem', fontSize: '0.85rem', color: 'var(--color-error)' }}>{txnEntry.error}</div>
+                                    ) : (
+                                      <table className="expanded-table">
+                                        <thead>
+                                          <tr>
+                                            <th>TE Number</th>
+                                            <th>Txn Date</th>
+                                            <th>DDO Code</th>
+                                            <th>Description</th>
+                                            <th className="text-right">Receipt (Rs.)</th>
+                                            <th className="text-right">Payment (Rs.)</th>
+                                            <th>Remark</th>
+                                          </tr>
+                                        </thead>
+                                        <tbody>
+                                          {(txnEntry?.rows || []).map((txn, tIdx) => (
+                                            <tr key={tIdx}>
+                                              <td>{txn['TE Number'] || '–'}</td>
+                                              <td>{txn['Txn Date'] || '–'}</td>
+                                              <td>{txn['DDO Code'] || '–'}</td>
+                                              <td>{txn['Description'] || '–'}</td>
+                                              <td className="text-right" style={{ color: parseNumber(txn['Receipt (Rs.)']) > 0 ? 'var(--color-success)' : 'inherit', fontWeight: 600 }}>
+                                                {txn['Receipt (Rs.)'] || '–'}
+                                              </td>
+                                              <td className="text-right" style={{ color: parseNumber(txn['Payment (Rs.)']) > 0 ? 'var(--color-warning)' : 'inherit', fontWeight: 600 }}>
+                                                {txn['Payment (Rs.)'] || '–'}
+                                              </td>
+                                              <td>{txn['Remark'] || '–'}</td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              ) : (
+                <table className="premium-table">
+                  <thead>
+                    <tr>
+                      <th>TE Number</th>
+                      <th>Txn Date</th>
+                      <th>Month</th>
+                      <th>Region</th>
+                      <th>DDO</th>
+                      <th>HO</th>
+                      <th>Division</th>
+                      <th>HOA</th>
+                      <th>Description</th>
+                      <th className="text-right">Receipts</th>
+                      <th className="text-right">Payments</th>
+                      <th>Remark</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {elekhaDetailedRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={12} className="text-center" style={{ padding: '3rem', color: 'var(--text-secondary)' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
+                            <AlertCircle size={24} style={{ color: 'var(--color-warning)' }} />
+                            <span style={{ fontWeight: 600 }}>{elekhaDetailedLoading ? 'Fetching transactions from server...' : 'No transactions found matching active filters.'}</span>
+                          </div>
+                        </td>
+                      </tr>
+                    ) : (
+                      elekhaDetailedRows.map((row, idx) => (
+                        <tr key={idx}>
+                          <td>{row['TE Number'] || '–'}</td>
+                          <td>{row['Txn Date'] || '–'}</td>
+                          <td>{row['Month'] || '–'}</td>
+                          <td>{row['Region'] || '–'}</td>
+                          <td>{row['DDO Code'] || '–'}</td>
+                          <td>{row['HO'] || '–'}</td>
+                          <td>{row['Division'] || '–'}</td>
+                          <td>{row['HOA'] || '–'}</td>
+                          <td style={{ maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis' }} title={row.Description}>
+                            {row.Description || '–'}
+                          </td>
+                          <td className="text-right" style={{ color: parseNumber(row['Receipt (Rs.)']) > 0 ? 'var(--color-success)' : 'inherit' }}>
+                            {row['Receipt (Rs.)'] || '–'}
+                          </td>
+                          <td className="text-right" style={{ color: parseNumber(row['Payment (Rs.)']) > 0 ? 'var(--color-warning)' : 'inherit' }}>
+                            {row['Payment (Rs.)'] || '–'}
+                          </td>
+                          <td style={{ maxWidth: '150px', overflow: 'hidden', textOverflow: 'ellipsis' }} title={row.Remark}>
+                            {row.Remark || '–'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              )}
             </div>
 
             {/* Pagination and Exports */}
-            {filteredElekhaData.length > 0 && (
+            {(elekhaViewMode === 'consolidated' ? filteredElekhaData.length : elekhaDetailedTotal) > 0 && (() => {
+              const totalElekhaCount = elekhaViewMode === 'consolidated' ? filteredElekhaData.length : elekhaDetailedTotal;
+              return (
               <div className="pagination-controls" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-<div></div>
+                <div></div>
 
                 <div style={{ display: 'flex', gap: '1rem', alignItems: 'center' }}>
                   <div className="pagination-info">
-                    Showing <strong>{elekhaPage * elekhaRowsPerPage + 1}</strong> to <strong>{Math.min((elekhaPage + 1) * elekhaRowsPerPage, filteredElekhaData.length)}</strong> of <strong>{filteredElekhaData.length}</strong> records
+                    Showing <strong>{elekhaPage * elekhaRowsPerPage + 1}</strong> to <strong>{Math.min((elekhaPage + 1) * elekhaRowsPerPage, totalElekhaCount)}</strong> of <strong>{totalElekhaCount.toLocaleString()}</strong> {elekhaViewMode === 'consolidated' ? 'groups' : 'records'}
                   </div>
                   <select
                     className="custom-select"
@@ -5176,7 +6182,7 @@ export default function App() {
                           setElekhaPageInput(val);
                           if (val) {
                             const pNum = parseInt(val, 10) - 1;
-                            const maxPage = Math.ceil(filteredElekhaData.length / elekhaRowsPerPage) - 1;
+                            const maxPage = Math.ceil(totalElekhaCount / elekhaRowsPerPage) - 1;
                             if (pNum >= 0 && pNum <= maxPage) {
                               setElekhaPage(pNum);
                             }
@@ -5194,12 +6200,12 @@ export default function App() {
                           fontSize: '0.85rem'
                         }}
                       />
-                      <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>/ {Math.ceil(filteredElekhaData.length / elekhaRowsPerPage)}</span>
+                      <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>/ {Math.ceil(totalElekhaCount / elekhaRowsPerPage)}</span>
                     </div>
 
                     <button
                       className="pg-btn"
-                      disabled={(elekhaPage + 1) * elekhaRowsPerPage >= filteredElekhaData.length}
+                      disabled={(elekhaPage + 1) * elekhaRowsPerPage >= totalElekhaCount}
                       onClick={() => setElekhaPage(prev => prev + 1)}
                     >
                       Next <ChevronRight size={16} />
@@ -5207,7 +6213,8 @@ export default function App() {
                   </div>
                 </div>
               </div>
-            )}
+              );
+            })()}
           </>
         )}
 
@@ -5280,6 +6287,11 @@ export default function App() {
             </div>
           ) : (
             <>
+              {isRevenueLoading && (
+                <div style={{ padding: '0.85rem 1rem', marginBottom: '0.75rem', borderRadius: 'var(--radius-md)', backgroundColor: 'rgba(201, 162, 39, 0.08)', border: '1px solid rgba(201, 162, 39, 0.25)', color: 'var(--text-primary)', fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <RefreshCw size={15} className="spin" /> Loading Vertical Revenue summary...
+                </div>
+              )}
               {/* Filter Headers section */}
               <div className="card-title-row" style={{ display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: '1.25rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '1.5rem' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
